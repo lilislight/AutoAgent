@@ -178,7 +178,7 @@ class TransientMemoryTests(unittest.TestCase):
             app.invoke(workflow, {'value': 0, 'blob': ''}, session_id='aggregate')
         repository = app._repository
         before = repository.state('aggregate')
-        event, after = repository._pending['aggregate']
+        event, after, _ = repository._pending['aggregate']
         self.assertTrue(all(c.output is not None for c in before.invocation.scheduler.operator_calls.values()))
         self.assertTrue(all(c.output is None for c in after.invocation.scheduler.operator_calls.values()))
         self.assertIsNotNone(before.invocation.scheduler.occurrences['map@root'].execution.mapped_input)

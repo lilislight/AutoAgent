@@ -306,7 +306,7 @@ entrypoint="{name}:workflow"
             retry=RetryPolicy(backoff=BackoffPolicy(initial_seconds=0, max_seconds=0)), resource=ResourcePolicy(1)),
             Node("backup", identity, input_mapping=backup)], edges=[Edge("primary", "backup", on="error", id="failed")])
         async with AutoAgentHost(workflows=[workflow], settings=self.settings) as host:
-            result = await run(host, "retry-storage", {"text": "original"})
+            result = await run(host, "retry-storage", {"text": "original"}, recording_mode='debug')
             self.assertEqual(result.status, "completed", result.error)
             self.assertEqual(result.output, {"text": "original"})
             row = await host._persistence.get_invocation(result.invocation_id)

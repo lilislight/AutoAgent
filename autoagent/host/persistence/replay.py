@@ -87,10 +87,10 @@ async def replay_events(conn, iid, page, storage):
         if event['event_name'] in ('invocation.forked','fork.state_imported'):
             batches[event['event_id']]['initial_edges'] = await edge_states(storage,conn,iid,sequence=event['sequence'])
     calls = meta.tables['operator_calls']
-    started_event = calls.c.input_ref['id'].as_string()
+    started_event = calls.c.start_event_id
     starts = select(started_event.label('event_id'), n.c.node_id, n.c.occurrence_id, func.count().label('count')).select_from(
         calls.join(n, and_(n.c.invocation_id == iid, n.c.occurrence_id == calls.c.occurrence_id))).where(
-        calls.c.invocation_id == iid, calls.c.input_ref['kind'].as_string() == 'runtime_event',
+        calls.c.invocation_id == iid,
         started_event.in_(ids)).group_by(started_event, n.c.node_id, n.c.occurrence_id)
     for row in (await conn.execute(starts)).mappings():
         batches[row['event_id']]['call_starts'].append(dict(node_id=row['node_id'], occurrence_id=row['occurrence_id'], count=row['count']))

@@ -40,8 +40,9 @@ class CheckpointManagementTests(unittest.IsolatedAsyncioTestCase):
         return AutoAgentHost(workflows=workflows or [Workflow('work', nodes=[Node('work', identity)])],
             settings=replace(self.settings, **settings), environment={})
 
-    async def run_work(self, host, session_id='session', text='value'):
-        ref = await host.execute('work', {'text': text}, session_id=session_id, entry_node_id='work')
+    async def run_work(self, host, session_id='session', text='value', *, recording_mode=None):
+        ref = await host.execute('work', {'text': text}, session_id=session_id, entry_node_id='work',
+                                 recording_mode=recording_mode)
         await host.join(ref)
         return ref
 
@@ -66,10 +67,10 @@ class CheckpointManagementTests(unittest.IsolatedAsyncioTestCase):
     async def test_historical_sequence_preserves_live_state_and_current_recovery_anchor(self):
         """An old Invocation's exact Event prefix never replaces the latest Session state or anchor."""
         async with self.host() as host:
-            first = await self.run_work(host, text='first')
+            first = await self.run_work(host, text='first', recording_mode='debug')
             events = (await host._persistence.runtime_events(first.session_id, limit=100)).items
             target = next(event for event in events if event['event_name'] == 'node_occurrence.started')
-            latest = await self.run_work(host, text='second')
+            latest = await self.run_work(host, text='second', recording_mode='debug')
             current = await host.create_checkpoint(latest.session_id)
             before = await host._persistence.get_session(latest.session_id)
             old = await host.create_checkpoint(first.session_id, sequence=target['sequence'], pinned=True)
@@ -88,7 +89,7 @@ class CheckpointManagementTests(unittest.IsolatedAsyncioTestCase):
         child = Workflow('history-child', nodes=[Node('wait', Wait(Value, Value))])
         parent = Workflow('history-parent', nodes=[Node('spawn', Spawn(child, 'wait')), Node('await', Await())], edges=[Edge('spawn', 'await')])
         async with self.host([parent]) as host:
-            ref = await host.execute(parent.id, {'text': 'ask'}, entry_node_id='spawn')
+            ref = await host.execute(parent.id, {'text': 'ask'}, entry_node_id='spawn', recording_mode='debug')
             before = await host.join(ref)
             info = await host.create_checkpoint(ref.session_id)
             child_member = next(member for member in info['members'] if member['session_id'] != ref.session_id)
@@ -120,7 +121,8 @@ class CheckpointManagementTests(unittest.IsolatedAsyncioTestCase):
             await app.aclose()
         async with self.host([wf]) as host:
             await host._persistence.import_checkpoint(graph)
-            ref = await host.execute(wf.id, {'text': 'new'}, session_id=result.ref.session_id, entry_node_id='work')
+            ref = await host.execute(wf.id, {'text': 'new'}, session_id=result.ref.session_id, entry_node_id='work',
+                                     recording_mode='debug')
             await host.join(ref)
             events = (await host._persistence.runtime_events(ref.session_id, limit=100)).items
             target = next(event for event in events if event['event_name'] == 'node_occurrence.started')
@@ -273,7 +275,7 @@ class CheckpointManagementTests(unittest.IsolatedAsyncioTestCase):
     async def test_server_checkpoint_api_and_invalid_requests(self):
         """HTTP metadata, capture, Pin and deletion use bounded queries and explicit errors."""
         async with self.host() as host:
-            ref = await self.run_work(host)
+            ref = await self.run_work(host, recording_mode='debug')
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(host, ui=False)), base_url='http://test') as client:
                 base = '/api/v2'
                 response = await client.post(base + '/session-checkpoints', json={'session_id':ref.session_id,'pinned':True})

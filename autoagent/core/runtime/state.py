@@ -125,6 +125,7 @@ class NodeOccurrenceState:
     metrics: DurableValue = None
     recovery_attempts: int = 0
     raw_input: DurableValue = None
+    failed_unit_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -975,6 +976,7 @@ def _validate_invocation_lifecycle(invocation: InvocationState) -> None:
 
 
 def _validate_occurrence_lifecycle(occurrence: NodeOccurrenceState) -> None:
+    _optional_non_negative(occurrence.failed_unit_index, "Node Occurrence failed_unit_index")
     if (occurrence.started_at_us is None) != (
         occurrence.started_sequence is None
     ):
@@ -1258,6 +1260,7 @@ def _occurrence_record(value: NodeOccurrenceState) -> dict[str, object]:
         "status": value.status,
         "output": thaw(value.output),
         "error": _error_record(value.error),
+        "failed_unit_index": value.failed_unit_index,
         "started_at_us": value.started_at_us,
         "completed_at_us": value.completed_at_us,
         "started_sequence": value.started_sequence,
@@ -1469,6 +1472,7 @@ def _occurrence_from_record(value: object) -> NodeOccurrenceState:
         metrics=freeze(record.get("metrics")),
         recovery_attempts=_integer(record, "recovery_attempts"),
         raw_input=freeze(record["raw_input"]),
+        failed_unit_index=_optional_integer(record, "failed_unit_index"),
     )
 
 

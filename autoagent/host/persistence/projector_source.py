@@ -1,7 +1,10 @@
 """Read projector metadata without decoding input/output/context Artifacts."""
+import json
+
 from .reading import MetadataReader
 from .projections import BUSINESS_FIELDS
 from .storage import SOURCES
+from .projection_facts import observation_payload
 
 
 class MetadataRecordReader:
@@ -70,6 +73,14 @@ async def metadata_record(storage, conn, kind, identity, *, availability=False, 
     if kind == 'runtime_event' and row is None:
         name, key, _ = SOURCES[kind]
         row = await storage.row(conn, name, **{key: identity})
+    if kind == 'runtime_event' and row.get('observation_text') is not None:
+        observed = json.loads(row['observation_text'])
+        record = {key: row[key] for key in ('session_id', 'invocation_id', 'sequence', 'event_name',
+                                            'occurred_at_us', 'schema_version')}
+        payload = observation_payload(json.loads(row['payload_text']), row['event_name'])
+        payload.update(observed.get('metadata', {}))
+        return dict(record, id=identity, payload=payload, recording_mode='standard',
+                    trace=observed.get('trace', ()))
     reader = await MetadataReader.open(storage, conn, kind, identity, row=row, refs=refs)
     metadata = MetadataRecordReader(reader, availability)
     if kind == 'runtime_event':

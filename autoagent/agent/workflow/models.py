@@ -119,9 +119,20 @@ class ToolTask(Model):
     operations: tuple[dict[str, JsonValue], ...] = ()
 
 
+class PreparedTurn(Model):
+    """Request metadata needed after dispatch."""
+
+    request_id: NonEmpty
+    model: NonEmpty | None
+    tools: tuple[ToolBinding, ...]
+    fingerprint: NonEmpty
+    source_count: int = Field(ge=0)
+    view_generation: int = Field(ge=0)
+
+
 class ToolBranchInput(Model):
     response: LLMResponse
-    prepared: PreparedRequest
+    prepared: PreparedTurn
 
 
 class AuthorizationObservation(Model):

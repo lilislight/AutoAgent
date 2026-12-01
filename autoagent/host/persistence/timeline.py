@@ -60,9 +60,9 @@ class TimelineQueries:
             events.c.event_name.in_(bootstrap)).correlate(table).exists()
         if kind == 'node':
             return ~inherited_node
-        reference = table.c.input_ref if kind == 'call' else table.c.request_ref
-        imported_at = select(events.c.occurred_at_us).where(reference['kind'].as_string() == 'runtime_event',
-            events.c.event_id == reference['id'].as_string(),events.c.event_name.in_(bootstrap)
+        reference = table.c.start_event_id if kind == 'call' else table.c.request_ref['id'].as_string()
+        imported_at = select(events.c.occurred_at_us).where(
+            events.c.event_id == reference, events.c.event_name.in_(bootstrap)
         ).correlate(table).scalar_subquery()
         # A null imported Input/Wait request has no value reference. A real new
         # Call/Wait always records its start/request Event, even for JSON null.

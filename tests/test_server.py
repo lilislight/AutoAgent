@@ -400,7 +400,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             calls, nodes, events = (meta.tables[k] for k in ('operator_calls', 'node_executions', 'runtime_events'))
             async with self.database_connection(host) as conn:
                 occurrences = (await conn.execute(select(nodes.c.occurrence_id).where(nodes.c.invocation_id == root.invocation_id, nodes.c.node_id == 'mapped').order_by(nodes.c.ordinal))).scalars().all()
-                starts = (await conn.execute(select(calls.c.occurrence_id, events.c.sequence).join(events, events.c.event_id == calls.c.input_ref['id'].as_string()).where(calls.c.invocation_id == root.invocation_id, calls.c.occurrence_id.in_(occurrences)).order_by(events.c.sequence))).all()
+                starts = (await conn.execute(select(calls.c.occurrence_id, events.c.sequence).join(events, events.c.event_id == calls.c.start_event_id).where(calls.c.invocation_id == root.invocation_id, calls.c.occurrence_id.in_(occurrences)).order_by(events.c.sequence))).all()
             self.assertEqual(len(occurrences), 3)
             expected = dict(zip(occurrences, (3, 2, 1)))
             self.assertEqual(next(r for r in (await host.get_execution_trace(root.invocation_id))['nodes'] if r['node_id'] == 'mapped')['call_count'], 1)
@@ -572,7 +572,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.host_settings=replace(self.host_settings,min_residency_seconds=60000,
             checkpoint_interval_seconds=60000,local_projections=False)
         async with self.host([wf]) as host:
-            root = await host.execute(wf.id, {'text': 'large-' + 'x' * (2 * 1024 * 1024)}, entry_node_id='mapped')
+            root = await host.execute(wf.id, {'text': 'large-' + 'x' * (2 * 1024 * 1024)}, entry_node_id='mapped',
+                                      recording_mode='debug')
             self.assertEqual((await host.join(root)).status, 'completed')
             calls = (await host.list_operator_calls(root.invocation_id, limit=100)).items
             await host._runtime.residency.stop()
@@ -630,7 +631,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
         wf = Workflow('timeline-map', nodes=[Node('mapped', identity, input_mapping=mapped, map=Map(aggregate=aggregated))])
         async with self.host([wf]) as host:
-            root = await host.execute(wf.id, {'text': 'x' * (2 * 1024 * 1024)}, entry_node_id='mapped')
+            root = await host.execute(wf.id, {'text': 'x' * (2 * 1024 * 1024)}, entry_node_id='mapped',
+                                      recording_mode='debug')
             await host.join(root)
             node = (await host.list_node_executions(root.invocation_id, 'mapped')).items[0]
             calls = (await host.list_operator_calls(root.invocation_id, occurrence_id=node['occurrence_id'])).items
@@ -734,7 +736,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
         wf = Workflow('preview-map', nodes=[Node('mapped', identity, input_mapping=mapped, map=Map(aggregate=aggregated))])
         async with self.host([wf]) as host:
-            root = await host.execute(wf.id, {'text': 'preview'}, entry_node_id='mapped')
+            root = await host.execute(wf.id, {'text': 'preview'}, entry_node_id='mapped', recording_mode='debug')
             await host.join(root)
             node = (await host.list_node_executions(root.invocation_id, 'mapped')).items[0]
             calls = (await host.list_operator_calls(root.invocation_id, occurrence_id=node['occurrence_id'])).items
@@ -953,7 +955,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         from autoagent.host.persistence.schema import meta
         wf = Workflow('replay-wait', nodes=[Node('approval', Wait(Value, Value))])
         async with self.host([wf]) as host:
-            root = await host.execute(wf.id, {'text': 'ask'}, entry_node_id='approval')
+            root = await host.execute(wf.id, {'text': 'ask'}, entry_node_id='approval', recording_mode='debug')
             await host.join(root)
             await host.pause(root)
             paused = await host.get_timeline_frame(root.invocation_id)
@@ -1177,7 +1179,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         definition = Workflow('stages', nodes=[Node('mapped', identity, input_mapping=mapped, map=Map(aggregate=aggregated), output_binding=bound), Node('finish', identity)], edges=[Edge('mapped', 'finish', id='done', condition=condition)])
         payload = {'text': 'stage-data-' + 'x' * (2 * 1024 * 1024)}
         async with self.host([definition]) as host:
-            run = await host.execute('stages', payload, entry_node_id='mapped')
+            run = await host.execute('stages', payload, entry_node_id='mapped', recording_mode='debug')
             result = await host.join(run)
             iid = result.invocation_id
             oid = (await host.list_node_executions(iid, 'mapped')).items[0]['occurrence_id']
@@ -1399,7 +1401,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         from autoagent.host.persistence.reading import SourceReader
         payload = {"text":"large-value-" + "z" * (2 * 1024 * 1024)}
         async with self.host() as host:
-            result = await host.execute("catalog", payload, entry_node_id="identity")
+            result = await host.execute("catalog", payload, entry_node_id="identity", recording_mode='debug')
             result = await host.join(result)
             iid = result.invocation_id
             storage = host._persistence._writer.storage

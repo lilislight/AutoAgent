@@ -195,6 +195,7 @@ class NodeExecutor:
         aggregate: bool = True,
         _retain_outputs: bool = True,
         resolve_unit=None,
+        _on_unit_error=None,
     ) -> NodeExecutionResult:
         if not _retain_outputs and aggregate:
             raise ValueError("Discarding transient outputs requires external aggregation.")
@@ -263,7 +264,12 @@ class NodeExecutor:
                             return
                         index = next_index
                         next_index += 1
-                    unit_results[index] = await run_unit(index, value[index])
+                    try:
+                        unit_results[index] = await run_unit(index, value[index])
+                    except Exception:
+                        if _on_unit_error is not None:
+                            _on_unit_error(index)
+                        raise
 
             tasks = tuple(asyncio.create_task(worker()) for _ in range(limit))
             try:

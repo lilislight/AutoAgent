@@ -72,7 +72,7 @@ class ServerDemoContracts:
         catalog = await client.get("/api/v2/workflows")
         self.assertEqual(catalog.status_code, 200, catalog.text)
         workflows = {item["workflow_id"]: item for item in catalog.json()["items"]}
-        self.assertEqual(set(workflows), {"agent", "researcher", "autoagent.agent"})
+        self.assertEqual(set(workflows), {"agent", "researcher", "autoagent.agent", "demo_greeting"})
         revision = workflows["agent"]["revision_id"]
         spec = await client.get("/api/v2/workflow-run-spec", params={"workflow_id": "agent",
             "revision_id": revision, "entry_node_id": "start"})

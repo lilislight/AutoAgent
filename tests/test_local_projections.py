@@ -55,7 +55,8 @@ class LocalProjectionContracts:
         """Events proactively build metadata while large business values stay outside the cache."""
         wf = Workflow('live-projection', nodes=[Node('work', identity)])
         async with self.host([wf]) as host:
-            ref = await host.execute(wf.id, {'text': 'private-body-' + 'x' * 20000}, entry_node_id='work')
+            ref = await host.execute(wf.id, {'text': 'private-body-' + 'x' * 20000}, entry_node_id='work',
+                                     recording_mode='debug')
             await host.join(ref)
             await host._persistence.flush()
             await self.wait_live(host, lambda s, c: s.observed_order == host._persistence._writer.store_order
@@ -170,7 +171,7 @@ class LocalProjectionContracts:
         """Fork lineage and inherited metadata remain correct in proactively warmed caches."""
         wf = Workflow('live-fork', nodes=[Node('work', identity)])
         async with self.host([wf]) as host:
-            ref = await host.execute(wf.id, {'text': 'source'}, entry_node_id='work')
+            ref = await host.execute(wf.id, {'text': 'source'}, entry_node_id='work', recording_mode='debug')
             await host.join(ref)
             await host._persistence.flush()
             events = (await host.list_execution_events(ref.invocation_id, names=['node_occurrence.completed'])).items

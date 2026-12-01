@@ -13,6 +13,67 @@ from .scheduling import occurrence_key
 from .values import freeze, DurableValue
 
 
+def recovery_evidence(event, state, previous, operations):
+    """Yield only values used by terminal recovery as they become available."""
+    invocation = state.invocation
+    if invocation is None or isinstance(invocation, ChildResult):
+        return
+    scheduler = invocation.scheduler
+    before = previous.invocation if previous is not None else None
+    if before is not None and (isinstance(before, ChildResult) or before.id != invocation.id):
+        before = None
+    collections = {
+        ('invocation', 'scheduler', 'occurrences'): scheduler.occurrences,
+        ('invocation', 'scheduler', 'operator_calls'): scheduler.operator_calls,
+        ('invocation', 'scheduler', 'resolutions'): scheduler.resolutions,
+        ('invocation', 'child_plans'): invocation.child_plans,
+    }
+    prior = {path: getattr(before if path[1] == 'child_plans' else before.scheduler, path[-1])
+             for path in collections} if before is not None else {}
+    touched = {path: {} for path in collections}
+    for operation in operations:
+        path = operation.path
+        for prefix, collection in collections.items():
+            if len(path) <= len(prefix) and prefix[:len(path)] == path:
+                if prefix[-1] != 'child_plans':
+                    touched[prefix].update(dict.fromkeys(prior.get(prefix, ())))
+                    if prefix[-1] == 'operator_calls':
+                        touched[prefix].update(dict.fromkeys(collection))
+                elif event.event_name in ('invocation.forked', 'fork.state_imported'):
+                    touched[prefix].update(dict.fromkeys(collection))
+            elif path[:len(prefix)] == prefix:
+                touched[prefix][path[len(prefix)]] = None
+
+    for prefix, identities in touched.items():
+        name = prefix[-1]
+        for identity in identities:
+            item = collections[prefix].get(identity)
+            old = prior.get(prefix, {}).get(identity)
+            if name == 'occurrences':
+                if old is not None and old.execution.phase != 'none' and (item is None or item.execution.phase == 'none'):
+                    yield 'workspaces', identity, old.execution
+                if old is not None and old.status == 'completed' and old.output is not None and (item is None or item.output is None):
+                    yield 'outputs', identity, old.output
+            elif name == 'operator_calls':
+                # The current Call already owns its completed result. Copy it
+                # into retained evidence only when the Runtime releases it.
+                if (item is not None and item.operator_id.startswith('system_command:') and
+                        item.input is not None and (old is None or old.input is None)):
+                    yield 'calls', identity, item
+                elif old is not None and old.status == 'completed' and (item is None or
+                        old.output is not None and item.output is None):
+                    yield 'calls', identity, old
+            elif name == 'child_plans':
+                if item is not None and event.event_name in ('child_invocation.planned', 'invocation.forked', 'fork.state_imported'):
+                    yield 'plans', identity, item
+            elif old is not None and item is None:
+                yield 'resolutions', identity, old
+    if isinstance(event.payload, NodeCompleted) and event.payload.output is not None:
+        current = scheduler.occurrences.get(event.payload.occurrence_id)
+        if current is None or current.output is None:
+            yield 'outputs', event.payload.occurrence_id, event.payload.output
+
+
 @dataclass(frozen=True, slots=True)
 class RecoverySource:
     """Caller-owned canonical history. Core never keeps this history after admission."""
@@ -23,6 +84,54 @@ class RecoverySource:
     outputs: Mapping[str, Mapping[str, DurableValue]]
     plans: Mapping[str, Mapping[str, ChildInvocationPlan]]
     resolutions: Mapping
+
+    @classmethod
+    def from_records(cls, states, retained):
+        """Build a recovery lookup from current States and explicitly retained values."""
+        from .state import _call_from_record, _child_plan_from_record, _execution_from_record, _resolution_from_record
+
+        decoders = {'workspaces': _execution_from_record, 'calls': _call_from_record, 'outputs': freeze,
+                    'plans': _child_plan_from_record, 'resolutions': _resolution_from_record}
+        full, mapped, values = {}, {}, {kind: {} for kind in decoders}
+        for sid, state in states.items():
+            if state.invocation is not None and not isinstance(state.invocation, ChildResult):
+                full[sid] = state
+        for sid, kind, identity, value in retained:
+            if kind == 'full_state':
+                full[sid] = RuntimeState.from_record(value)
+            elif kind == 'mapped_inputs':
+                mapped.setdefault(sid, {})[identity] = freeze(value)
+            else:
+                values[kind].setdefault(sid, {})[identity] = decoders[kind](value)
+        for sid, state in full.items():
+            invocation = state.invocation
+            scheduler = invocation.scheduler
+            work = values['workspaces'].setdefault(sid, {})
+            outputs = values['outputs'].setdefault(sid, {})
+            for key, occurrence in scheduler.occurrences.items():
+                if occurrence.execution.phase != 'none':
+                    work[key] = occurrence.execution
+                if occurrence.output is not None:
+                    outputs[key] = occurrence.output
+            for key, value in mapped.get(sid, {}).items():
+                workspace = work.get(key, NodeExecutionState())
+                if 'aggregated' not in workspace.completed_stages:
+                    work[key] = replace(workspace, mapped_input=value,
+                        completed_stages=tuple(dict.fromkeys((*workspace.completed_stages, 'input_mapped'))))
+            calls = values['calls'].setdefault(sid, {})
+            for key, call in scheduler.operator_calls.items():
+                saved = calls.get(key)
+                if saved is not None:
+                    call = replace(call, input=call.input if call.input is not None else saved.input,
+                                   output=call.output if call.output is not None else saved.output)
+                calls[key] = call
+            plans = values['plans'].setdefault(sid, {})
+            for key, plan in invocation.child_plans.items():
+                plans.setdefault(key, plan)
+            values['resolutions'].setdefault(sid, {}).update(scheduler.resolutions)
+        return cls(MappingProxyType(dict(states)), MappingProxyType(full), *(
+            MappingProxyType({sid: MappingProxyType(group) for sid, group in values[kind].items()})
+            for kind in decoders))
 
     @classmethod
     def from_events(cls, events: Iterable[RuntimeEvent], *, initial_states=None) -> RecoverySource:
@@ -151,7 +260,7 @@ def prepare_recovery(root, current, source, workflow_for_state, request_id, now)
         deferred = {oid for oid in targets if any(a.source_occurrence_id in targets for a in sched.occurrences[oid].activations)}
         removed |= deferred
         reset = targets | removed
-        for oid in targets:
+        for oid in deferred:
             item = sched.occurrences[oid]
             if item.started_at_us is not None and workflow.node(item.node_id).recovery_mode.mode == 'never':
                 raise RuntimeTransitionError('RECOVERY_NOT_ALLOWED', f'Node {item.node_id!r} does not permit recomputation.')
@@ -172,8 +281,6 @@ def prepare_recovery(root, current, source, workflow_for_state, request_id, now)
                 nodes[oid] = replace(item, output=source.outputs.get(sid, {}).get(oid, item.output))
                 continue
             node = workflow.node(item.node_id)
-            if item.started_at_us is not None and node.recovery_mode.mode == 'never':
-                raise RuntimeTransitionError('RECOVERY_NOT_ALLOWED', f'Node {item.node_id!r} does not permit recomputation.')
             upstream_changed = any(a.source_occurrence_id in targets for a in item.activations)
             workspace = (NodeExecutionState() if upstream_changed else
                          source.workspaces.get(sid, {}).get(oid, NodeExecutionState()))
@@ -186,12 +293,19 @@ def prepare_recovery(root, current, source, workflow_for_state, request_id, now)
                     cached[str(call.unit_index)] = freeze({'id': call.id, 'operator_id': call.operator_id, 'output': call.output})
                 elif call.operator_id.startswith('system_command:') and call.input is not None:
                     command_inputs[str(call.unit_index)] = call.input
+            if item.started_at_us is not None and node.recovery_mode.mode == 'never':
+                aggregate_ready = 'aggregated' in workspace.completed_stages and oid not in invalid_units
+                required = (1 if node.map is None else
+                            len(workspace.mapped_input) if workspace.mapped_input is not None else None)
+                calls_ready = required is not None and all(str(index) in cached for index in range(required))
+                if not node.recovery_mode.reuse_completed_calls or not (aggregate_ready or calls_ready):
+                    raise RuntimeTransitionError('RECOVERY_NOT_ALLOWED', f'Node {item.node_id!r} does not permit recomputation.')
             workspace = replace(workspace, phase='started', fault=None,
                 completed_stages=tuple(x for x in workspace.completed_stages if x not in ({'routing_resolved', 'aggregated', 'output_bound'} if oid in invalid_units else {'routing_resolved'})),
                 routing=(), routing_source_status=None, reused_calls=freeze(cached), command_inputs=freeze(command_inputs))
             nodes[renamed[oid]] = replace(item, id=renamed[oid], status='ready', error=None, output=None,
                 started_at_us=None, completed_at_us=None, started_sequence=None, ready_at_us=now,
-                recovery_attempts=0, metrics=freeze({}), execution=workspace)
+                recovery_attempts=0, metrics=freeze({}), execution=workspace, failed_unit_index=None)
         for item in nodes.values():
             if item.status != 'completed':
                 continue

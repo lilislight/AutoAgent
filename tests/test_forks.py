@@ -19,6 +19,7 @@ from autoagent import (
 )
 from autoagent.core.app import AutoAgentApp
 from autoagent.host import AutoAgentHost, HostSettings, HostRunConflict
+from autoagent.host.persistence import PersistenceConfig
 from tests.postgres import POSTGRES_TEST_URL, PostgreSQLDatabase
 
 
@@ -107,7 +108,8 @@ async def partial_null_map() -> None:
 class ForkTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.settings = HostSettings(database_url='sqlite+aiosqlite:///' + str(Path(self.temp.name)/'fork.db'))
+        self.settings = HostSettings(database_url='sqlite+aiosqlite:///' + str(Path(self.temp.name)/'fork.db'),
+                                     persistence=PersistenceConfig(recording_mode='debug'))
 
     async def asyncTearDown(self):
         self.temp.cleanup()
@@ -557,7 +559,9 @@ class ForkTests(unittest.IsolatedAsyncioTestCase):
             write=host._persistence._writer.storage.write_transaction
             async def rejected(conn,entries):
                 await write(conn,entries)
-                raise ValueError('injected storage rejection')
+                if any(entry.kind == 'runtime_event' and entry.light['event_name'] == 'invocation.forked'
+                       for entry in entries):
+                    raise ValueError('injected storage rejection')
             with patch.object(host._persistence._writer.storage,'write_transaction',side_effect=rejected):
                 with self.assertRaisesRegex(ValueError,'injected storage'):
                     await host.fork(ref.invocation_id,sequence=event['sequence'],session_id='rolled-back')

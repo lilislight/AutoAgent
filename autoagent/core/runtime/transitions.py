@@ -4,7 +4,7 @@ from __future__ import annotations
 from ..commands.models import SYSTEM_COMMAND_IDS, INLINE_COMMAND_IDS
 from .events import ResumeReceiptReleased, CancellationRequested
 from .events import GraphPauseRequested, GraphPaused, GraphResumed
-from .signals import SignalAccepted, SignalsReceived, SignalReceiptReleased, signal_delta
+from .signals import SignalAccepted, SignalsReceived, SignalReceiptReleased, signal_operations
 
 from collections import ChainMap
 from collections.abc import Mapping
@@ -27,13 +27,13 @@ from .operations import StateDelta, StateOperation
 from .state import (
     RuntimeState, SessionState, InvocationState, SchedulerState, ChildResult, child_input_digest, release_child_inputs,
     NodeOccurrenceState, NodeExecutionState, OperatorCallState, WaitState,
-    ChildInvocationPlan, ChildUnitState, _validate_scope,
+    ChildInvocationPlan, ChildUnitState, _context_path_key, _validate_scope,
 )
 from .scheduling import SchedulerDelta, boundary_key, occurrence_key
 from .values import freeze
 from ._overlay import PlanningOverlay
 from ._context_index import revision_index, _previews
-from ._chunked import ChunkedUnits, runtime_mapping, child_units
+from ._chunked import runtime_mapping, child_units
 from ._execution_index import ExecutionIndex
 from ._retention import released_outputs
 
@@ -51,7 +51,11 @@ def _retire_execution(execution):
 class TransitionPlanner:
     """Generate explicit mutations for a semantic boundary against current State."""
 
-    def plan(self, state, payload, *, occurred_at_us, session_id=None,
+    def plan(self, state, payload, **options):
+        """Capture the native mutations in a replayable Debug Delta."""
+        return StateDelta(self.plan_operations(state, payload, **options))
+
+    def plan_operations(self, state, payload, *, occurred_at_us, session_id=None,
              invocation_id=None, scheduler_delta=None, _execution_index=None,
              _output_node_ids=None, recovery_state=None, recovery_plan=None):
         validate_payload(payload)
@@ -83,7 +87,7 @@ class TransitionPlanner:
             if not isinstance(payload.context, Mapping):
                 raise TypeError("Session Context must be a mapping.")
             put(("session",), SessionState(session_id, payload.context, occurred_at_us, occurred_at_us))
-            return StateDelta(tuple(operations))
+            return tuple(operations)
         if session is None:
             raise RuntimeTransitionError("SESSION_NOT_OPEN", "Event requires an open Session.")
         if invocation_id is None:
@@ -102,14 +106,14 @@ class TransitionPlanner:
                 replace(new.scheduler, initialized=True), scheduler_delta, occurred_at_us))
             put(("invocation",), new)
             put(("session", "latest_invocation_id"), invocation_id)
-            return StateDelta(tuple(operations))
+            return tuple(operations)
         if inv is None or inv.id != invocation_id:
             raise RuntimeTransitionError("INVOCATION_MISMATCH", "Event targets another Invocation.")
         if isinstance(payload, RecoveryPrepared):
             if inv.status not in {'failed', 'cancelled'} or inv.pending_recovery is not None or recovery_plan is None:
                 raise RuntimeTransitionError('RECOVERY_PREPARATION_INVALID', 'Recovery requires a settled failed or cancelled Root.')
             put(('invocation', 'pending_recovery'), freeze(recovery_plan))
-            return StateDelta(tuple(operations))
+            return tuple(operations)
         if isinstance(payload, InvocationReopened):
             candidate = recovery_state
             if candidate is None or candidate.session.id != session_id or candidate.invocation.id != inv.id:
@@ -124,7 +128,7 @@ class TransitionPlanner:
                 raise RuntimeTransitionError('RECOVERY_STATE_INVALID', 'Recovery cannot replace another Revision or execution round.')
             put(('session',), replace(candidate.session, updated_at_us=occurred_at_us))
             put(('invocation',), candidate.invocation)
-            return StateDelta(tuple(operations))
+            return tuple(operations)
         if isinstance(payload, (GraphPauseRequested, GraphPaused, GraphResumed)):
             expected = {GraphPauseRequested: {"active"}, GraphPaused: {"pausing"},
                         GraphResumed: {"paused", "pausing"}}[type(payload)]
@@ -132,20 +136,20 @@ class TransitionPlanner:
                 raise RuntimeTransitionError("GRAPH_CONTROL_INVALID", "Invalid graph control transition.")
             value = {GraphPauseRequested: "pausing", GraphPaused: "paused", GraphResumed: "active"}[type(payload)]
             put(("invocation", "control_state"), value)
-            return StateDelta(tuple(operations))
+            return tuple(operations)
         if isinstance(payload, (SignalAccepted, SignalsReceived, SignalReceiptReleased)):
-            delta = signal_delta(self, state, payload, occurred_at_us, session_id, invocation_id, _execution_index)
-            return StateDelta((*operations, *delta.operations))
+            changes = signal_operations(self, state, payload, occurred_at_us, session_id, invocation_id, _execution_index)
+            return (*operations, *changes)
         if isinstance(payload, CancellationRequested):
             if inv.terminal or inv.stopping:
                 raise RuntimeTransitionError('INVOCATION_STOPPING', 'Cancellation is already decided.')
             if child_input_digest(payload.reason) != payload.origin['reason_digest']:
                 raise ValueError('Cancellation reason digest mismatch.')
-            delta = self.plan(state, InvocationSettling('cancelled', reason=payload.reason),
+            changes = self.plan_operations(state, InvocationSettling('cancelled', reason=payload.reason),
                 occurred_at_us=occurred_at_us, session_id=session_id, invocation_id=invocation_id,
                 _execution_index=_execution_index)
-            return StateDelta((*delta.operations, StateOperation._from_owned(
-                'replace', ('invocation', 'cancel_origin'), payload.origin)))
+            return (*changes, StateOperation._from_owned(
+                'replace', ('invocation', 'cancel_origin'), payload.origin))
         if isinstance(payload, ChildCompacted):
             if isinstance(inv, ChildResult) or not inv.terminal or any(
                 u.phase not in {"terminal", "abandoned"} for p in inv.child_plans.values() for u in p.units
@@ -160,7 +164,7 @@ class TransitionPlanner:
                 inv.recovery_count, inv.last_recovery_id)
             put(("invocation",), result)
             put(("session",), replace(session, context=freeze({}), context_path_revisions=MappingProxyType({}), updated_at_us=occurred_at_us))
-            return StateDelta(tuple(operations))
+            return tuple(operations)
         if isinstance(payload, ResumeReceiptReleased):
             receipt = inv.resume_receipts.get(payload.call_id)
             if receipt is None:
@@ -173,7 +177,7 @@ class TransitionPlanner:
             put(("invocation", "resume_receipt_frontiers", receipt['session_id']),
                 freeze({'invocation_id': receipt['invocation_id'], 'sequence': sequence}),
                 "replace" if previous else "add")
-            return StateDelta(tuple(operations))
+            return tuple(operations)
         if inv.terminal and not isinstance(payload, ChildInvocationPhaseChanged):
             raise RuntimeTransitionError("INVOCATION_TRANSITION_INVALID", "Invocation is already terminal.")
         sched = inv.scheduler
@@ -204,7 +208,8 @@ class TransitionPlanner:
                 put((*SCHED, "occurrences", item.id), planned.occurrences[item.id], "add")
             for item in delta.revived:
                 occurrence_put(planned.occurrences[item.id])
-            put((*SCHED, "ready"), planned.ready)
+            for index in range(len(before.ready), len(planned.ready)):
+                put((*SCHED, "ready", index), planned.ready[index], "add")
             return planned
         if isinstance(payload, NodeStarted):
             require_occ("ready")
@@ -216,7 +221,7 @@ class TransitionPlanner:
             count = sched.node_executions.get(occ.node_id, 0)
             put((*SCHED, "node_executions", occ.node_id), count + 1,
                 "replace" if occ.node_id in sched.node_executions else "add")
-            put((*SCHED, "ready"), tuple(key for key in sched.ready if key != oid))
+            put((*SCHED, "ready", sched.ready.index(oid)), None, "remove")
         elif isinstance(payload, InputMapped):
             require_occ(); workspace(occ, phase="input_mapped", mapped_input=payload.mapped_input)
         elif isinstance(payload, CapabilityResolved):
@@ -260,6 +265,8 @@ class TransitionPlanner:
                 routing_source_status=payload.source_status)
         elif isinstance(payload, NodeFaulted):
             require_occ(); workspace(occ, phase="faulted", fault=payload.error)
+            if payload.failed_unit_index is not None:
+                put((*SCHED, "occurrences", oid, "failed_unit_index"), payload.failed_unit_index)
         elif isinstance(payload, CommandInvoked):
             require_occ({"running"})
             parent = sched.operator_calls.get(payload.parent_call_id)
@@ -276,14 +283,15 @@ class TransitionPlanner:
                 "operator_id": payload.operator_id, "unit_index": payload.unit_index, "key": payload.key,
                 "status": "running", "input": payload.input, "output": None,
                 "deadline_at_us": payload.deadline_at_us}
-            workspace(occ, inline_commands=freeze({**occ.execution.inline_commands, payload.call_id: record}))
+            put((*SCHED, "occurrences", oid, "execution", "inline_commands", payload.call_id),
+                freeze(record), "add")
         elif isinstance(payload, CommandReturned):
             require_occ({"running"})
             record = occ.execution.inline_commands.get(payload.call_id)
             if record is None or record["status"] != "running":
                 raise RuntimeTransitionError("COMMAND_NOT_RUNNING", "Nested Command is not running.")
-            workspace(occ, inline_commands=freeze({**occ.execution.inline_commands,
-                payload.call_id: {**record, "status": "completed", "output": payload.output}}))
+            put((*SCHED, "occurrences", oid, "execution", "inline_commands", payload.call_id),
+                freeze({**record, "status": "completed", "output": payload.output}))
         elif isinstance(payload, OperatorCallStarted):
             require_occ({"running", "waiting"})
             if payload.call_id in sched.operator_calls:
@@ -332,10 +340,9 @@ class TransitionPlanner:
             if success:
                 patch = occ.execution.pending_context_patch
                 updated_session, updated_inv = self._apply_context_patch(session, inv, occ, patch, state.sequence+1)
-                for name, updated in (("session", updated_session), ("invocation", updated_inv)):
-                    if getattr(patch, name):
-                        put((name, "context"), updated.context)
-                        put((name, "context_path_revisions"), updated.context_path_revisions)
+                for name, before, updated in (("session", session, updated_session), ("invocation", inv, updated_inv)):
+                    changes = getattr(patch, name)
+                    operations.extend(_context_delta(name, before, updated, changes))
             planned = graph(scheduler_delta, replace(sched, occurrences=ChainMap({oid: terminal}, sched.occurrences)))
             retention_index = _execution_index or ExecutionIndex(state)
             for key in retention_index.calls_by_occurrence.get(oid, ()):
@@ -366,9 +373,9 @@ class TransitionPlanner:
                 ) and any(item.status == "waiting" for item in remaining):
                     put(("invocation", "status"), "waiting")
         elif isinstance(payload, CommandAwakened):
-            from .waits import awakening_delta
-            delta = awakening_delta(self, state, payload, occurred_at_us, session_id, invocation_id, _execution_index)
-            return StateDelta((*operations, *delta.operations))
+            from .waits import awakening_operations
+            changes = awakening_operations(self, state, payload, occurred_at_us, session_id, invocation_id, _execution_index)
+            return (*operations, *changes)
         elif isinstance(payload, WaitRequested):
             require_occ({"running", "waiting"})
             if payload.wait_id in sched.waits:
@@ -471,15 +478,8 @@ class TransitionPlanner:
             unit = plan.units[payload.unit_index]
             if {"planned":"opened", "opened":"accepted", "accepted":"terminal"}.get(unit.phase) != payload.phase and not (inv.stopping and (payload.phase == "terminal" or (payload.phase == "abandoned" and unit.phase == "planned"))):
                 raise RuntimeTransitionError("CHILD_PHASE_INVALID", "Invalid Child phase transition.")
-            updated = replace(unit, phase=payload.phase)
-            if isinstance(plan.units, ChunkedUnits) or len(plan.units) >= 512:
-                units = plan.units if isinstance(plan.units, ChunkedUnits) else ChunkedUnits(plan.units)
-                units = units.replace_at(payload.unit_index, updated)
-            else:
-                units = list(plan.units)
-                units[payload.unit_index] = updated
-                units = tuple(units)
-            put(("invocation", "child_plans", plan.creation_id), replace(plan, units=units))
+            put(("invocation", "child_plans", plan.creation_id, "units", payload.unit_index),
+                replace(unit, phase=payload.phase))
         else:
             raise RuntimeTransitionError("EVENT_TYPE_UNSUPPORTED", "Unsupported semantic boundary.")
         if isinstance(payload, (InvocationCompleted, InvocationFailed, InvocationCancelled)):
@@ -510,7 +510,7 @@ class TransitionPlanner:
         elif isinstance(payload, (InvocationCompleted, InvocationSettling, InvocationFailed, InvocationCancelled)):
             if any(not u.input_released for p in inv.child_plans.values() for u in p.units):
                 put(("invocation", "child_plans"), release_child_inputs(inv.child_plans))
-        return StateDelta(tuple(operations))
+        return tuple(operations)
 
     def preview_context_patch(
         self,
@@ -790,6 +790,41 @@ def _apply_context_operations(
 def _paths_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
     size = min(len(left), len(right))
     return left[:size] == right[:size]
+
+
+def _context_delta(scope, before, after, changes):
+    """Persist the leaves changed by the patch and the ancestors it created."""
+    created = set()
+    for change in changes:
+        path = change.path
+        old, new = before.context, after.context
+        for depth, key in enumerate(path[:-1], 1):
+            new = new[key]
+            child = old.get(key)
+            if not isinstance(child, Mapping):
+                prefix = path[:depth]
+                if prefix not in created:
+                    created.add(prefix)
+                    yield StateOperation._from_owned('replace' if key in old else 'add',
+                                                     (scope, 'context', *prefix), new)
+                break
+            old = child
+        else:
+            key = path[-1]
+            target = (scope, 'context', *path)
+            if key not in new:
+                if key in old:
+                    yield StateOperation._from_owned('remove', target)
+            elif change.operation == 'extend' and key in old:
+                for index in range(len(old[key]), len(new[key])):
+                    yield StateOperation._from_owned('add', (*target, index), new[key][index])
+            elif change.operation == 'replace_at':
+                index = change.value[0]
+                yield StateOperation._from_owned('replace', (*target, index), new[key][index])
+            else:
+                yield StateOperation._from_owned('replace' if key in old else 'add', target, new[key])
+        yield StateOperation._from_owned('replace' if path in before.context_path_revisions else 'add',
+            (scope, 'context_path_revisions', _context_path_key(path)), after.context_path_revisions[path])
 
 
 def _other_active(scheduler, occurrence_id, index):

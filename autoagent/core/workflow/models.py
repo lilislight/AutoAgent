@@ -171,12 +171,15 @@ class Map:
 class Recovery:
     """Recomputation requires an explicit replay-safe declaration.
 
-    The ``never`` mode rejects uncertain crash replay and reopening an already
-    started terminal occurrence. It does not disable Retry or an unstarted Node.
+    Standard recording saves completed Operator results with
+    ``reuse_completed_calls`` until the Node commits. The ``never`` mode rejects
+    uncertain crash replay and allows a started terminal Node to reopen when
+    all required results were saved. Retry and unstarted Nodes can still run.
     """
 
     mode: Literal["never", "replay_safe"] = "never"
     max_attempts: int = 1
+    reuse_completed_calls: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, str) or self.mode not in {
@@ -186,6 +189,8 @@ class Recovery:
             raise ValueError("Recovery mode is invalid.")
         if not _positive_int(self.max_attempts):
             raise ValueError("Recovery max_attempts must be positive.")
+        if not isinstance(self.reuse_completed_calls, bool):
+            raise TypeError("Recovery reuse_completed_calls must be boolean.")
 
 
 @dataclass(frozen=True, slots=True)

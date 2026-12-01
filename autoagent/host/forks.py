@@ -25,10 +25,19 @@ class ForkControls:
             raise HostRunConflict('FORK_POSITION_INVALID', 'The Event must belong to the selected Invocation.')
         if event['event_name'] == 'signal.inherited' or event['event_name'] == 'invocation.forked' and event['initialization_events'] > 1:
             raise HostRunConflict('FORK_TRANSITION_IN_PROGRESS','Choose a position after Fork initialization completes.')
-        bundle = await self._persistence.read_checkpoint_position(row['session_id'], sequence, full_history=True)
+        try:
+            bundle = await self._persistence.read_checkpoint_position(row['session_id'], sequence, full_history=True)
+        except ValueError as error:
+            raise HostRunConflict('FORK_POSITION_INVALID', str(error)) from error
         def rebuild():
             graph = self._runtime._restore_graph(bundle)
             anchor = RuntimeGraphCheckpoint.from_record(bundle['checkpoint']) if bundle['checkpoint'] else None
+            if 'checkpoint_recovery' in bundle:
+                captured, evidence = bundle['checkpoint_recovery']
+                states = {member.session_id: member.state for member in graph.sessions}
+                if any(state.invocation is not None and sid not in captured for sid, state in states.items()):
+                    raise ValueError('This Standard Checkpoint is missing recovery records for part of the graph.')
+                return graph, RecoverySource.from_records(states, evidence)
             source = RecoverySource.from_events((RuntimeEvent.from_record(e)
                 for records in bundle['events'].values() for e in records),
                 initial_states={s.session_id:s.state for s in anchor.sessions} if anchor else None)
@@ -66,7 +75,7 @@ class ForkControls:
                 lease = self._runtime.residency.entry(root_sid)
                 lease.users += 1
                 try:
-                    await self._persistence.initialize_fork(plan.events)
+                    await self._persistence.initialize_fork(plan.events, recording_mode=row['recording_mode'])
                     root_id = plan.events[0].invocation_id
                     ref = await self._runtime.reference(root_id)
                     await self._runtime.ensure_resident(ref)

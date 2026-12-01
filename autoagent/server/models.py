@@ -52,6 +52,7 @@ class RunWorkflowRequest(BaseModel):
     session_mode: Literal["new", "existing"] = "new"
     session_id: str | None = Field(None, min_length=1, max_length=512)
     session_context: dict[str, JsonValue] | None = None
+    recording_mode: Literal['standard', 'debug'] | None = None
 
     @model_validator(mode="after")
     def validate_session(self):

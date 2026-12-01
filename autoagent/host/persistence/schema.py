@@ -113,6 +113,8 @@ table(
     ),
     c("payload_text", Text, False),
     c("delta_text"),
+    c("observation_text"),
+    c('state_digest'),
     UniqueConstraint("session_id", "sequence"),
     UniqueConstraint("store_order"),
     CheckConstraint("sequence >= 1"),
@@ -155,6 +157,15 @@ table(
     CheckConstraint("sequence >= 1"),
 )
 table(
+    'checkpoint_recovery_records',
+    c('checkpoint_id', Text, False, True),
+    c('session_id', Text, False, True),
+    c('path', Text, False, True),
+    c('value_text'),
+    c('value_hash', Text, True, False, 'artifacts.hash'),
+    ForeignKeyConstraint(['checkpoint_id'], ['checkpoints.checkpoint_id'], ondelete='CASCADE'),
+)
+table(
     "sessions",
     c("session_id", Text, False, True),
     c("created_at_us", B),
@@ -180,6 +191,7 @@ table(
     c("started_at_us", B),
     c("completed_at_us", B),
     c("last_sequence", B, False),
+    c('recording_mode', Text, False, server_default='debug'),
     c("root_invocation_id", Text, False),
     c("parent_invocation_id"),
     c("parent_occurrence_id"),
@@ -194,6 +206,7 @@ table(
     CheckConstraint(
         "status IS NULL OR status IN ('created','running','waiting','settling','completed','failed','cancelled')"
     ),
+    CheckConstraint("recording_mode IN ('standard','debug')"),
     CheckConstraint(
         "pending_outcome IS NULL OR pending_outcome IN ('completed','failed','cancelled')"
     ),
@@ -275,6 +288,7 @@ table(
     c("unit_index", Integer, False),
     c("status", Text, False),
     c("started_at_us", B, False),
+    c("start_event_id"),
     c("completed_at_us", B),
     c("queue_duration_ns", B, False),
     c("execution_duration_ns", B),
@@ -434,5 +448,23 @@ table(
     c('kind', Text, False, True),
     c('identity', Text, False, True),
     c('data', J, False),
+)
+# Mutable recovery state. A position and its records are committed together.
+table(
+    'runtime_state_heads',
+    c('session_id', Text, False, True),
+    c('sequence', B, False),
+    c('event_id', Text, False),
+    c('schema_version', Integer, False),
+)
+table(
+    'runtime_state_records',
+    c('session_id', Text, False, True, 'runtime_state_heads.session_id'),
+    c('path', Text, False, True),
+    c('first_sequence', B, False),
+    c('first_index', Integer, False),
+    c('value_text'),
+    c('value_hash', Text, True, False, 'artifacts.hash'),
+    CheckConstraint('value_hash IS NULL OR value_text IS NULL'),
 )
 PERSISTED_TABLES = tuple(meta.tables.values())

@@ -16,7 +16,7 @@ from .schema import meta
 SUMMARY_FIELDS = frozenset({
     "invocation_id", "session_id", "workflow_id", "workflow_version", "workflow_revision_id",
     "root_invocation_id", "parent_invocation_id", "parent_occurrence_id", "entry_node_id",
-    "status", "control_state", "started_at_us", "completed_at_us", "last_sequence",
+    "status", "control_state", "started_at_us", "completed_at_us", "last_sequence", "recording_mode",
     "occurrence_id", "node_id", "scope", "phase", "ready_at_us", "recovery_attempts",
     "call_id", "operator_id", "operator_definition_id", "unit_index", "queue_duration_ns",
     "execution_duration_ns", "error_type", "error_code", "error_phase", "wait_id", "kind",
@@ -192,15 +192,15 @@ def trace_cursor(cursor):
 
 
 async def node_call_counts(conn, iid, sequence=None, occurrence_ids=None):
-    """Count Call starts using projection references, without reading Event values."""
+    """Count Call starts from their Event identities without reading business values."""
     calls, nodes, events = (meta.tables[k] for k in ('operator_calls', 'node_executions', 'runtime_events'))
     source = calls.join(nodes, and_(nodes.c.invocation_id == calls.c.invocation_id, nodes.c.occurrence_id == calls.c.occurrence_id))
     statement = select(nodes.c.occurrence_id, func.count()).select_from(source).where(calls.c.invocation_id == iid)
     if occurrence_ids is not None:
         statement = statement.where(nodes.c.occurrence_id.in_(occurrence_ids))
     if sequence is not None:
-        statement = statement.join(events, events.c.event_id == calls.c.input_ref['id'].as_string()).where(
-            calls.c.input_ref['kind'].as_string() == 'runtime_event', events.c.invocation_id == iid, events.c.sequence <= sequence)
+        statement = statement.join(events, events.c.event_id == calls.c.start_event_id).where(
+            events.c.invocation_id == iid, events.c.sequence <= sequence)
     return dict((await conn.execute(statement.group_by(nodes.c.occurrence_id))).all())
 
 

@@ -1,14 +1,16 @@
 """Read exact historical fields without installing a Runtime or hydrating its graph.
 
-Core commits Context as whole-field replacements. Resolve the last applicable
-State Operation (including ancestor replacements), then read only the requested
-JSON subtree. Checkpoints are optional bases, never newly persisted query results.
+Resolve the last applicable ancestor, then apply changes to the requested JSON
+subtree. Checkpoints are optional bases for historical reads.
 """
 
 import json
 
 from sqlalchemy import LargeBinary, cast, func, select
 
+from autoagent.core.runtime.recovery_state import REMOVED, apply_record_value
+
+from .codec import pointer as json_pointer
 from .models import FormatError, InspectionError
 from .reading import SourceReader, pointer_tokens
 from .schema import meta
@@ -52,19 +54,20 @@ class BoundedReader(SourceReader):
     """SourceReader with query-local limits checked before fetching JSON bodies."""
 
     @classmethod
-    async def open(cls, storage, conn, kind, identity, budget):
+    async def open(cls, storage, conn, kind, identity, budget, *, section='delta'):
         name, key, body = SOURCES[kind]
         table = meta.tables[name]
-        column = table.c.delta_text if kind == "runtime_event" else table.c[body]
+        column = table.c[section + '_text'] if kind == "runtime_event" else table.c[body]
         length = func.length(cast(column, LargeBinary)) if storage.sqlite else func.octet_length(column)
         size = await conn.scalar(select(length).where(table.c[key] == identity))
         budget.consume(size or 0)
         text = await conn.scalar(select(column).where(table.c[key] == identity))
-        record = {"delta": json.loads(text) if text else None} if kind == "runtime_event" else json.loads(text)
+        record = {section: json.loads(text) if text else None} if kind == "runtime_event" else json.loads(text)
         refs = meta.tables["artifact_refs"]
         where = [refs.c.owner_kind == kind, refs.c.owner_id == identity]
         if kind == "runtime_event":
-            where.append((refs.c.path == "/delta") | refs.c.path.startswith("/delta/", autoescape=True))
+            prefix = '/' + section
+            where.append((refs.c.path == prefix) | refs.c.path.startswith(prefix + '/', autoescape=True))
         references = {r.path: r.artifact_hash for r in (await conn.execute(
             select(refs.c.path, refs.c.artifact_hash).where(*where)))}
         reader = cls(storage, conn, record, references)
@@ -73,12 +76,15 @@ class BoundedReader(SourceReader):
 
     async def _read(self, value, refs, path, deep, loading):
         if "" in refs and refs[""] not in self.cache and deep != "present":
+            from .codec import COMPRESSED_STATE
+
             artifacts = meta.tables["artifacts"]
-            row = (await self.conn.execute(select(func.length(artifacts.c.body), artifacts.c.logical_bytes)
+            row = (await self.conn.execute(select(func.length(artifacts.c.body), artifacts.c.logical_bytes,
+                                                   func.substr(artifacts.c.body, 1, 1))
                 .where(artifacts.c.hash == refs[""]))).first()
             if row is None:
                 raise FormatError("Missing Artifact.")
-            self.budget.consume(row[0])
+            self.budget.consume(max(row[0], row[1]) if row[2] == COMPRESSED_STATE else row[0])
             if not path and deep is True and row[1] > self.budget.result_bytes:
                 raise InspectionError("INSPECTION_LIMIT", "Selected Artifact exceeds the result budget. Narrow --path or raise AUTOAGENT_INSPECTION_RESULT_BYTES.")
         return await super()._read(value, refs, path, deep, loading)
@@ -124,7 +130,8 @@ class StateInspection:
                 invs.c.parent_invocation_id).where(invs.c.invocation_id == iid))).first()
             if inv is None:
                 return None
-            target = (await conn.execute(select(events.c.event_id, events.c.event_name, events.c.occurred_at_us)
+            target = (await conn.execute(select(events.c.event_id, events.c.event_name, events.c.occurred_at_us,
+                events.c.state_digest.is_not(None).label('materialized'))
                 .where(events.c.session_id == inv.session_id, events.c.invocation_id == iid,
                     events.c.sequence == sequence))).first()
             if target is None:
@@ -137,7 +144,15 @@ class StateInspection:
                 .order_by(members.c.sequence.desc(), members.c.checkpoint_id).limit(1))).first()
             paths = {"context": ("invocation", field)} if field else {"context": (scope, "context")} if scope else {
                 key: ("invocation", key) for key in _SUMMARY_FIELDS}
-            resolved, sources, scanned = await self._resolve(conn, inv.session_id, sequence, anchor, paths, budget, pointer)
+            if target.materialized and field and target.event_name in ('invocation.completed', 'invocation.failed'):
+                reader = await self._reader(conn, 'runtime_event', target.event_id, budget, section='payload')
+                resolved = {'context': await _optional(reader, ('payload', field), pointer=pointer)}
+                sources, scanned = {'context': dict(kind='runtime_event', id=target.event_id, sequence=sequence)}, 0
+            elif target.materialized and (anchor is None or anchor.sequence != sequence):
+                resolved, sources, scanned = await self._materialized(conn, inv.session_id, iid, sequence,
+                    paths, scope, pointer, budget)
+            else:
+                resolved, sources, scanned = await self._resolve(conn, inv.session_id, sequence, anchor, paths, budget, pointer)
             result = dict(position=position, view="durable")
             # The source position is fixed even if this store frontier advances.
             result["read"] = dict(frontier=frontier, scanned_events=scanned)
@@ -168,14 +183,48 @@ class StateInspection:
                 budget.check_result(result)
             return result
 
-    async def _reader(self, conn, kind, identity, budget):
+    async def _materialized(self, conn, session_id, invocation_id, sequence, paths, scope, pointer, budget):
+        from .recovery_state import HEADS, REMOVED, conversation_at, materialized_context, state_field
+
+        position = await conn.scalar(select(HEADS.c.sequence).where(HEADS.c.session_id == session_id))
+        business = position != sequence and scope == 'session' and pointer_tokens(pointer)[:1] == ('agent_conversation',)
+        if position != sequence and not business:
+            raise InspectionError('HISTORY_UNAVAILABLE', 'This position was recorded without a detailed Trace.')
+        source = dict(kind='conversation' if business else 'runtime_state', sequence=sequence)
+        values = {}
+        for field, path in paths.items():
+            kind = SourceReader if budget is None else BoundedReader
+            if business:
+                value = await conversation_at(self.queries.storage, conn, session_id, invocation_id, sequence,
+                                              pointer_tokens(pointer)[1:], kind, budget)
+            elif scope:
+                value = await materialized_context(self.queries.storage, conn, session_id, path,
+                                                    pointer_tokens(pointer), kind, budget)
+            else:
+                reader = await state_field(self.queries.storage, conn, session_id, path, reader_type=kind, budget=budget)
+                value = await _optional(reader, (), pointer=pointer) if reader else _MISSING
+            values[field] = _MISSING if value is REMOVED else value
+        return values, dict.fromkeys(paths, source), 0
+
+    async def _reader(self, conn, kind, identity, budget, *, section='delta'):
         if budget is None:
             return await SourceReader.open(self.queries.storage, conn, kind, identity)
-        return await BoundedReader.open(self.queries.storage, conn, kind, identity, budget)
+        return await BoundedReader.open(self.queries.storage, conn, kind, identity, budget, section=section)
 
     async def _resolve(self, conn, sid, sequence, anchor, paths, budget, pointer):
         events = meta.tables["runtime_events"]
         remaining, values, sources = dict(paths), {}, {}
+        changes = []
+        tokens = pointer_tokens(pointer)
+        if "context" in remaining:
+            remaining["context"] += tokens
+
+        def context_value(value):
+            if value is not _MISSING:
+                for path, change in reversed(changes):
+                    apply_record_value(value, path, change)
+            return value
+
         after = anchor.sequence if anchor else 0
         before, expected = sequence + 1, sequence
         scanned = 0
@@ -203,18 +252,29 @@ class StateInspection:
                         if op not in ("add", "replace", "remove") or not path:
                             raise FormatError("Unsupported historical State Operation.")
                         for key, wanted in tuple(remaining.items()):
-                            if path == wanted[:len(path)]:
+                            comparison = tuple(map(str, path)) if key == "context" else path
+                            if comparison == wanted[:len(path)]:
                                 source = dict(kind="runtime_event", id=event.event_id, sequence=event.sequence)
-                                value = _MISSING if op == "remove" else await _optional(
-                                    reader, (*base, "value", *wanted[len(path):]), pointer=pointer)
+                                if op == "remove":
+                                    value = _MISSING
+                                elif key == "context":
+                                    value = context_value(await _optional(reader, (*base, "value"),
+                                        pointer=json_pointer(wanted[len(path):])))
+                                else:
+                                    value = await _optional(reader, (*base, "value", *wanted[len(path):]))
                                 if key == "context" and path == ("invocation",) and value is _MISSING:
                                     kind = await _optional(reader, (*base, "value", "kind"))
                                     if kind == "child_result":
                                         source["reason"] = "released"
-                                values[key], sources[key] = value, source
+                                values[key] = value
+                                sources.setdefault(key, source)
                                 del remaining[key]
-                            elif wanted == path[:len(wanted)]:
-                                raise FormatError("Granular Context State Operations require an updated inspection reader.")
+                            elif key == "context" and wanted == comparison[:len(wanted)]:
+                                relative = path[len(wanted):]
+                                change = REMOVED if op == "remove" else await reader.read((*base, "value"))
+                                changes.append((relative, change))
+                                sources.setdefault(key, dict(kind="runtime_event", id=event.event_id,
+                                                             sequence=event.sequence))
                 # Readers and their decoded Artifact caches live for one Event only.
                 del reader
                 if not remaining:
@@ -231,8 +291,11 @@ class StateInspection:
             if member is None:
                 raise FormatError("Checkpoint metadata references a missing Session member.")
             for key, wanted in remaining.items():
-                values[key] = await _optional(reader, (*member, *wanted), pointer=pointer)
-                sources[key] = dict(kind="checkpoint", id=anchor.checkpoint_id, sequence=anchor.sequence)
+                if key == "context":
+                    values[key] = context_value(await _optional(reader, (*member, *paths[key]), pointer=pointer))
+                else:
+                    values[key] = await _optional(reader, (*member, *wanted))
+                sources.setdefault(key, dict(kind="checkpoint", id=anchor.checkpoint_id, sequence=anchor.sequence))
                 if key == "context" and wanted[0] == "invocation" and values[key] is _MISSING:
                     kind = await _optional(reader, (*member, "invocation", "kind"))
                     if kind == "child_result":

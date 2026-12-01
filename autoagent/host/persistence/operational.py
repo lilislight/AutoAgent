@@ -137,6 +137,7 @@ class OperationalBatch:
                 await self.put('sessions', dict(session_id=csid), dict(created_at_us=None,
                     durable_sequence=0, history_start_sequence=1, latest_invocation_id=None))
             values = dict(session_id=csid, workflow_revision_id=plan['workflow_revision_id'],
+                recording_mode=parent.get('recording_mode', 'debug'),
                 entry_node_id=plan['entry_node_id'], root_invocation_id=parent['root_invocation_id'],
                 parent_invocation_id=iid, parent_occurrence_id=plan['parent_occurrence_id'],
                 creation_id=plan['creation_id'], unit_index=unit['unit_index'], ownership_phase=unit['phase'])
@@ -164,32 +165,31 @@ class OperationalBatch:
                 workflow_revision_id=payload['workflow_revision_id'], entry_node_id=payload['entry_node_id'],
                 root_invocation_id=(old or {}).get('root_invocation_id',iid), status='running',
                 control_state='active', recovery_count=0, recovery_pending=False,
+                recording_mode=event.get('recording_mode', 'debug'),
                 started_at_us=stamp, last_sequence=seq,
-                input_ref=ref('payload','input') if name=='invocation.started' else ref('delta','operations',1,'value','input')))
-        operations = (event.get('delta') or {}).get('operations', ())
-        for index, operation in enumerate(operations):
-            path, value = operation['path'], operation.get('value')
-            if operation['op'] == 'remove':
-                if path[:2] == ['invocation','scheduler'] and len(path)==4:
-                    table = {'occurrences':'active_nodes','waits':'active_waits'}.get(path[2])
-                    if table:
-                        await self.remove(table, invocation_id=iid, **{('occurrence_id' if table=='active_nodes' else 'wait_id'):path[3]})
-                continue
-            if path == ['invocation']:
+                input_ref=ref('payload','input') if name=='invocation.started' or event.get('recording_mode') == 'standard'
+                    else ref('delta','operations',1,'value','input')))
+        from .projection_facts import projection_facts
+
+        for kind, identity, value, path, added in projection_facts(event):
+            if kind == 'node_removed':
+                await self.remove('active_nodes', invocation_id=iid, occurrence_id=identity)
+            elif kind == 'wait_removed':
+                await self.remove('active_waits', invocation_id=iid, wait_id=identity)
+            elif kind == 'invocation_snapshot':
                 fields = ('status','pending_outcome','control_state','recovery_count','last_recovery_id','started_at_us','completed_at_us')
                 values = {k:value[k] for k in fields if k in value}
                 values['recovery_pending'] = bool(value.get('pending_recovery'))
                 if name in ('invocation.forked','fork.state_imported'):
                     for field in ('input','output','error'):
                         if value.get(field) is not None:
-                            values[field+'_ref'] = ref('delta','operations',index,'value',field)
+                            values[field+'_ref'] = (ref('payload', field) if event.get('recording_mode') == 'standard'
+                                                    else ref(*path,field))
                 if name == 'invocation.reopened':
                     values.update(error_ref=None,error_type=None,error_code=None,output_ref=None)
                 await self.put('invocations', dict(invocation_id=iid), values)
-                # Whole-State replacements (recovery/fork) replace active work.
                 for table in ('active_nodes','active_waits'):
                     source = meta.tables[table]
-                    # Foreign keys prove these tables empty for a new Invocation.
                     if not fresh:
                         for row in (await self.connection.execute(select(source).where(source.c.invocation_id==iid))).mappings():
                             key = {c.name:row[c.name] for c in source.primary_key}
@@ -198,25 +198,29 @@ class OperationalBatch:
                         if key[0] == iid:
                             await self.remove(table, **dict(zip(source.primary_key.columns.keys(),key)))
                 await self._scheduler(iid,value.get('scheduler',{}),'runtime_event',event['id'],
-                    ('delta','operations',index,'value','scheduler'), added=name=='invocation.started')
+                    (*path,'scheduler'), added=name=='invocation.started')
+                for wid in payload.get('wait_requests', {}):
+                    await self.put('active_waits', dict(invocation_id=iid, wait_id=wid),
+                                   dict(request_ref=ref('payload', 'wait_requests', wid)))
                 for plan in value.get('child_plans',{}).values():
                     await self._plan(iid,plan)
-            elif path[:2] == ['invocation','child_plans'] and len(path)==3:
+            elif kind == 'child_plan':
                 await self._plan(iid,value)
-            elif path[:2] == ['invocation','scheduler'] and len(path)==4:
-                field, key = path[2:]
-                if field in ('occurrences','waits'):
-                    await self._scheduler(iid,{field:{key:value}},'runtime_event',event['id'],
-                        ('delta','operations',index,'value'), added=operation['op']=='add')
-                    if field == 'waits' and value['status']=='waiting':
-                        await self.put('active_waits',dict(invocation_id=iid,wait_id=key),
-                            dict(request_ref=ref('delta','operations',index,'value','request')))
-            elif len(path)==2 and path[0]=='invocation':
-                if path[1]=='pending_recovery':
+            elif kind == 'child_phase':
+                await self.put('invocations', dict(invocation_id=value['invocation_id']),
+                               dict(ownership_phase=value['phase']))
+            elif kind in ('node', 'wait'):
+                field = 'occurrences' if kind == 'node' else 'waits'
+                await self._scheduler(iid,{field:{identity:value}},'runtime_event',event['id'],path,added=added)
+                if kind == 'wait' and value['status'] == 'waiting':
+                    await self.put('active_waits',dict(invocation_id=iid,wait_id=identity),
+                        dict(request_ref=ref(*path,'request')))
+            elif kind == 'invocation_field':
+                if identity == 'pending_recovery':
                     await self.put('invocations',dict(invocation_id=iid),dict(recovery_pending=bool(value)))
-                elif path[1] in ('status','pending_outcome','control_state','started_at_us','completed_at_us'):
-                    values = {path[1]:value}
-                    if path[1]=='pending_outcome' and value in ('failed','cancelled'):
+                else:
+                    values = {identity:value}
+                    if identity=='pending_outcome' and value in ('failed','cancelled'):
                         values['output_ref']=None
                     await self.put('invocations',dict(invocation_id=iid),values)
         await self.put('invocations',dict(invocation_id=iid),dict(last_sequence=seq))

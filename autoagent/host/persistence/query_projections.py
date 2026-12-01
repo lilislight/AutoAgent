@@ -26,7 +26,7 @@ STATEFUL_TABLES = ('sessions', 'invocations', 'node_executions', 'operator_calls
 
 
 async def reset(conn):
-    """Invalidate detailed read models atomically with a fact/history change."""
+    """Discard details and their frontier so both modes rebuild from stored facts."""
     for name in reversed(DETAIL_TABLES):
         await conn.execute(delete(meta.tables[name]))
     await conn.execute(delete(ENTITIES))
@@ -240,7 +240,7 @@ async def transactional(storage, conn, config, records, before):
     if frontier is None or frontier[1] != before:
         store_id = await conn.scalar(select(meta.tables['persistence_meta'].c.store_id))
         after = await progress(conn, store_id)
-        if after != before:
+        if after != before and not (after is None and before == 0 and not await anchor_ids(conn)):
             return await catch_up(storage, conn, config)
         frontier = (store_id, after)
         cache = None  # No proof that older cached rows describe this SQL cut.
@@ -250,11 +250,13 @@ async def transactional(storage, conn, config, records, before):
         group = records[start:start + config.projection_batch_count]
         batch = SQLProjector(conn, storage, config, cache=cache, store_id=frontier[0])
         await batch.prefetch([record for record, _, _ in group])
+        includes_debug = any(record.get('recording_mode') != 'standard' for record, _, _ in group)
         for index, (record, event_order, binding) in enumerate(group):
             await batch.runtime(record, event_order, binding)
-            if index % 64 == 63:
+            if includes_debug and index % 64 == 63:
                 check_capacity(batch, config)
-        check_capacity(batch, config)
+        if includes_debug:
+            check_capacity(batch, config)
         prepared = PreparedProjection(frontier[0], before, group[-1][1], batch, len(group), transactional=True)
         await publish(storage, conn, prepared)
         prepared.invalidate_cache(storage.metadata_cache)
@@ -279,13 +281,13 @@ async def prepare(storage, conn, config):
     rows = (await conn.execute(select(events).where(events.c.store_order > (after or 0),
         events.c.store_order <= header['last_store_order']).order_by(events.c.store_order)
         .limit(config.projection_batch_count))).mappings().all()
-    page_refs = {row['event_id']: {} for row in rows}
-    if rows:
+    page_refs = {row['event_id']: {} for row in rows if row['observation_text'] is None}
+    if page_refs:
         for owner, path, artifact_hash in await conn.execute(select(refs.c.owner_id, refs.c.path, refs.c.artifact_hash)
             .where(refs.c.owner_kind == 'runtime_event', refs.c.owner_id.in_(page_refs))):
             page_refs[owner][path] = artifact_hash
     records = [await metadata_record(storage, conn, 'runtime_event', row['event_id'], row=row,
-        refs=page_refs[row['event_id']], availability=row['event_name'] in ('invocation.forked', 'fork.state_imported'))
+        refs=page_refs.get(row['event_id']), availability=row['event_name'] in ('invocation.forked', 'fork.state_imported'))
         for row in rows]
     # Anchor rows already loaded must not be replaced by a prefetch miss.
     await batch.prefetch(records)
@@ -310,21 +312,25 @@ async def publish(storage, conn, prepared):
         current = await conn.scalar(select(header.c.store_id).with_for_update())
         if current != prepared.store_id or await progress(conn, current) != prepared.after:
             return False
+    await write_details(storage, conn, prepared.batch)
+    await storage.upsert(conn, STATE.name, [dict(id=1, store_id=current,
+        processed_order=prepared.order, updated_at_us=time.time_ns() // 1000)])
+    return True
+
+
+async def write_details(storage, conn, batch):
     for name in DETAIL_TABLES:
-        rows = prepared.batch.changed(name)
+        rows = batch.changed(name)
         if name in ('graph_changes', 'edge_evaluations'):
             await storage.insert_rows(conn, name, rows)
         else:
             await storage.upsert(conn, name, rows)
     entities = []
     for name in ('sessions', 'invocations'):
-        for row in prepared.batch.changed(name):
+        for row in batch.changed(name):
             entities.append(dict(kind=name, identity=row['session_id' if name == 'sessions' else 'invocation_id'],
                                  data=row))
     await storage.upsert(conn, ENTITIES.name, entities)
-    await storage.upsert(conn, STATE.name, [dict(id=1, store_id=current,
-        processed_order=prepared.order, updated_at_us=time.time_ns() // 1000)])
-    return True
 
 
 async def catch_up(storage, conn, config):

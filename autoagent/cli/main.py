@@ -82,6 +82,8 @@ def build_parser():
     invoke = groups.add_parser("invoke", parents=[common], allow_abbrev=False, help="Start a registered Workflow in a new or existing Session.")
     invoke.add_argument("workflow_id")
     invoke.add_argument("--revision-id")
+    invoke.add_argument("--recording-mode", choices=("standard", "debug"),
+                        help="Override the Host's recording mode for this Invocation.")
     invoke.add_argument("--entry-node", required=True)
     invoke.add_argument("--session-mode", choices=("new", "existing"), default="new")
     invoke.add_argument("--session-id")

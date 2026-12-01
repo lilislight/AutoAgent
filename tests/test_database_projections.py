@@ -162,7 +162,7 @@ class DatabaseProjectionContracts:
                     projection_cache_enabled=False, projection_batch_count=10000)
                 async with AutoAgentHost(workflows=[wf], settings=HostSettings(database_url=self.url,
                     persistence=config, local_projections=False), root=self.directory.name, environment={}) as host:
-                    ref = await host.execute(wf.id, {'text': 'original'}, entry_node_id='echo')
+                    ref = await host.execute(wf.id, {'text': 'original'}, entry_node_id='echo', recording_mode='debug')
                     await host.join(ref)
                     events = (await host.list_execution_events(ref.invocation_id,
                         names=['node_occurrence.waiting'], limit=100)).items

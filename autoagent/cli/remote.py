@@ -100,7 +100,7 @@ async def run_remote(options, value):
                 options._execution["session_id"] = options.session_id
             receipt = await client.request("POST", "/executions", body=dict(workflow_id=options.workflow_id,
                 revision_id=revision, entry_node_id=options.entry_node, input=value,
-                session_mode=options.session_mode, session_id=options.session_id))
+                session_mode=options.session_mode, session_id=options.session_id, recording_mode=options.recording_mode))
             if receipt.get("accepted") is not True or not all(isinstance(receipt.get(key), str) and receipt[key]
                     for key in ("invocation_id", "session_id", "workflow_id", "revision_id")):
                 raise CliError("OUTCOME_UNKNOWN", "Server did not return a valid execution receipt. Do not resubmit automatically.", exit_code=4)

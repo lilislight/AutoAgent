@@ -21,7 +21,10 @@ async def fingerprint(reader, path):
             if not remaining and kind == 'string':
                 return digest
             await reader._read(None, {'': digest}, (), False, frozenset())
-            value, refs, _ = reader.cache[digest]
+            value, refs, _, chunks = reader.cache[digest]
+            if chunks is not None:
+                value = await reader._read(None, {'': digest}, remaining, True, frozenset())
+                refs, remaining = {}, ()
         if remaining:
             token = remaining[0]
             prefix = pointer((token,))

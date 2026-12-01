@@ -318,6 +318,7 @@ def create_router(host: AutoAgentHost, *, settings: ServerSettings | None = None
             ref = await _query(host.execute_json(body.workflow_id, body.input,
                 revision_id=body.revision_id, entry_node_id=body.entry_node_id,
                 session_id=body.session_id, session_context=body.session_context,
+                recording_mode=body.recording_mode,
                 require_existing_session=body.session_mode == 'existing',
                 require_new_session=body.session_mode == 'new'), settings)
         except TypeError as exc:

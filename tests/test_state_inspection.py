@@ -55,7 +55,7 @@ class StateInspectionTests(unittest.IsolatedAsyncioTestCase):
         # Full-suite dataset tests can leave Python arenas resident. These tests
         # exercise history reads, independently of process residency admission.
         self.settings = HostSettings(database_url="sqlite+aiosqlite:///" + str(Path(self.temp.name) / "state.db"),
-            memory_budget_bytes=2 * 1024 * 1024 * 1024)
+            memory_budget_bytes=2 * 1024 * 1024 * 1024, persistence=PersistenceConfig(recording_mode='debug'))
 
     async def asyncTearDown(self):
         self.temp.cleanup()
@@ -103,6 +103,45 @@ class StateInspectionTests(unittest.IsolatedAsyncioTestCase):
                     saw_pending = True
                     self.assertNotIn("last", state.session.context)
             self.assertTrue(saw_pending)
+
+    async def test_context_leaf_updates_and_array_edits_roundtrip(self):
+        """Both modes reconstruct committed arrays, deleted keys, and explicit nulls after reopening."""
+        def edit(context: OutputBindingContext) -> ContextPatch:
+            return ContextPatch(session=(
+                ContextOperation.extend("items", ["appended"]),
+                ContextOperation.replace_at("other_items", 0, "replaced"),
+                ContextOperation.delete("details.remove"),
+                ContextOperation.set("details.nullable", None),
+                ContextOperation.set("new.left", 1),
+                ContextOperation.set("new.right", 2),
+            ))
+
+        workflow = Workflow("leaf-edits", nodes=[Node("write", echo, output_binding=edit)])
+        for mode in ("standard", "debug"):
+            with self.subTest(mode=mode):
+                async with self.host([workflow]) as host:
+                    ref = await host.execute(workflow.id, {"text": "input"}, recording_mode=mode,
+                        session_context={"items": ["original"], "other_items": ["other"], "untouched": "x" * 12000,
+                                         "details": {"remove": 1, "keep": 2}})
+                    result = await host.join(ref)
+                    self.assertEqual(result.status, "completed", result.error)
+                    sequence = (await self.events(host, ref))[-1]["sequence"]
+                    if mode == "debug":
+                        records = (await host._persistence.runtime_events(ref.session_id, limit=100)).items
+                        completed = next(item for item in records if item["event_name"] == "node_occurrence.completed")
+                        paths = [op["path"] for op in completed["delta"]["operations"]]
+                        self.assertNotIn(["session", "context"], paths)
+                        self.assertIn(["session", "context", "items", 1], paths)
+                async with self.host(read_only=True) as host:
+                    for pointer, available, value in (
+                        ("/items", True, ["original", "appended"]), ("/items/1", True, "appended"),
+                        ("/other_items/0", True, "replaced"), ("/details/remove", False, None),
+                        ("/details/nullable", True, None), ("/details/keep", True, 2),
+                        ("/new", True, {"left": 1, "right": 2}), ("/untouched", True, "x" * 12000),
+                    ):
+                        got = await host.read_execution_context(ref.invocation_id, sequence=sequence,
+                            scope="session", pointer=pointer)
+                        self.assertEqual((got["available"], got["value"]), (available, value), pointer)
 
     async def test_fixed_position_survives_resume_and_later_workflow_in_same_session(self):
         """Later commits and another Workflow never leak into an older Invocation's selected Context."""

@@ -58,11 +58,12 @@ class Maintenance:
         deps = meta.tables["artifact_dependencies"]
         arts = meta.tables["artifacts"]
         # A recursive CTE performs reachability without a global Python body cache.
-        reachable = (
-            select(refs.c.artifact_hash.label("hash"))
-            .distinct()
-            .cte("reachable", recursive=True)
-        )
+        records = meta.tables['runtime_state_records']
+        checkpoints = meta.tables['checkpoint_recovery_records']
+        roots = select(refs.c.artifact_hash.label('hash')).union(
+            select(records.c.value_hash).where(records.c.value_hash.is_not(None)),
+            select(checkpoints.c.value_hash).where(checkpoints.c.value_hash.is_not(None))).subquery()
+        reachable = select(roots.c.hash).cte('reachable', recursive=True)
         reachable = reachable.union(
             select(deps.c.child_hash.label("hash")).join(
                 reachable, deps.c.parent_hash == reachable.c.hash
@@ -118,6 +119,10 @@ class Maintenance:
 
     async def checkpoint_blockers(self, conn, identity):
         """Check only graph metadata and indexed member Invocations, never bodies."""
+        checkpoints = meta.tables['checkpoints']
+        reason = await conn.scalar(select(checkpoints.c.created_reason).where(checkpoints.c.checkpoint_id == identity))
+        if reason == 'debug_start':
+            return ['required_anchor']
         members, sessions = (meta.tables[name] for name in ('checkpoint_sessions', 'sessions'))
         covered = (await conn.execute(
             select(members.c.session_id, sessions.c.history_start_sequence)
@@ -196,6 +201,9 @@ class Maintenance:
             raise ConflictError(
                 "A Session contains other Root history; partial Session purge would break the Event prefix."
             )
+        for name in ('runtime_state_records', 'runtime_state_heads'):
+            table = meta.tables[name]
+            await conn.execute(delete(table).where(table.c.session_id.in_(sids)))
         events = meta.tables["runtime_events"]
         users = meta.tables["user_events"]
         cp = meta.tables["checkpoints"]
@@ -252,6 +260,8 @@ class Maintenance:
 
     async def rebuild(self, conn):
         from .query_projections import reset
+        from .projector_source import metadata_record
+
         await reset(conn)
         inv = meta.tables["invocations"]
         await conn.execute(
@@ -316,10 +326,8 @@ class Maintenance:
                 break
             batch = OperationalBatch(conn)
             for row in rows:
-                record = await self.storage.source(
-                    conn, "runtime_event", row["event_id"]
-                )
-                light = await self.writer.cpu(light_record, record)
+                light = await metadata_record(self.storage, conn, 'runtime_event', row['event_id'], row=row,
+                    availability=row['event_name'] in ('invocation.forked', 'fork.state_imported'))
                 session = await batch.get("sessions", session_id=row["session_id"])
                 if session and row["sequence"] <= session["durable_sequence"]:
                     continue

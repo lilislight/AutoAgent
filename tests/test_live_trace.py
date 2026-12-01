@@ -232,8 +232,8 @@ class LiveTraceTests(unittest.IsolatedAsyncioTestCase):
         """Rebuilt stores require a fresh baseline, while malformed or cross-Invocation cursors are rejected."""
         wf=Workflow('live-reset',nodes=[Node('identity',identity)])
         async with self.host(wf) as host:
-            first=await host.execute(wf.id,{'text':'first'},entry_node_id='identity')
-            second=await host.execute(wf.id,{'text':'second'},entry_node_id='identity')
+            first=await host.execute(wf.id,{'text':'first'},entry_node_id='identity',recording_mode='debug')
+            second=await host.execute(wf.id,{'text':'second'},entry_node_id='identity',recording_mode='debug')
             await host.join(first);await host.join(second)
             before=await host.get_trace_dataset(first.invocation_id)
             async with self.client(host) as client:

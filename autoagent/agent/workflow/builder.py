@@ -23,7 +23,7 @@ from .configuration import AgentWorkflowExtensions, AgentWorkflowPolicies
 from .models import (
     AgentApprovalRequest, AgentApprovalResponse, AgentInput, AgentResult,
     AgentWorkflowOptions, CompactionChunk, CompleteRoundInput, ContextPlan,
-    ContextPreparation, Conversation, PreparedRequest, RoundResult,
+    ContextPreparation, Conversation, PreparedRequest, PreparedTurn, RoundResult,
     ToolBranchInput, ToolBranchResult, ToolTask,
 )
 from .tools import branch_tools, execute_tool, prepare_tool_wait
@@ -31,7 +31,7 @@ from .questions import (
     ASK_USER_RESOURCE, AskUserRequest, AskUserResponse, QuestionResults, question_request,
 )
 from .subagents import WaitPreparationBatch, WaitPreparation, CompletedToolWait, CompletedToolWaitBatch, collect_tool_wait, AgentSignalMessage
-from .history import HistoryRoute, TokenAnchor, PendingToolRound
+from .history import HistoryRoute, TokenAnchor, PendingToolRound, conversation_changes
 from .projection import PROJECTION_VERSION
 from .provenance import restore_response
 from .runtime_context import AgentLLMStreamReducer, TIME_KEY, PLAN_KEY, append_time, append_plan
@@ -95,7 +95,7 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
         raise TypeError("tool_context_provider must implement get_context.")
     context_source = tool_context if tool_context is not None else tool_context_provider
     versioned_options = options.model_dump(mode="json", exclude={"include_ask_user": True, "subagents": {"enabled"}})
-    identity = {"runtime_binding": 1, "history_commits": 1, "final_inbox_check": 1, "agent_result": 2, "builtin_tool_results": 2,
+    identity = {"runtime_binding": 1, "history_commits": 2, "final_inbox_check": 1, "agent_result": 2, "builtin_tool_results": 2,
         "tool_routing": 4, "history_projection": PROJECTION_VERSION, "options": versioned_options,
         "resources": resources.manifest, "wait_collection": 1, "user_event_contract": 1,
         "workspace_context": 1, "skill_tools": 3, "file_tools": 3, "execution_tools": 3,
@@ -136,7 +136,8 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
     @hook
     async def start_binding(context: OutputBindingContext) -> ContextPatch:
         value = restore(AgentInput, context.output)
-        previous = conversation(context)
+        original = conversation(context)
+        previous = original
         reconcile = getattr(current_agent_context(), "reconcile_history", None)
         if previous.pending is not None and reconcile is not None:
             previous = await reconcile(previous, context.self_handle.invocation_id)
@@ -146,7 +147,8 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
         operations = [ContextOperation.set("agent", {"rounds": 0})]
         if binding is not None:
             operations.append(ContextOperation.set("agent_runtime_binding", binding))
-        return ContextPatch(session=(ContextOperation.set("agent_conversation", updated.model_dump(mode="json")),),
+        return ContextPatch(session=conversation_changes(
+            original if "agent_conversation" in context.session_context else None, updated),
             invocation=tuple(operations))
 
     @hook
@@ -194,14 +196,13 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
     @hook
     def prepared_binding(context: OutputBindingContext) -> ContextPatch:
         plan = restore(ContextPlan, context.output)
-        changed = plan.preparation.conversation != conversation(context)
         operations = [ContextOperation.set("agent.branch", None)]
         if options.user_events:
             operations.append(ContextOperation.set("agent.compaction", {
                 "id": OperatorCallContext.current().occurrence_id, "before_tokens": plan.estimate.input_tokens,
                 "generation": plan.base_generation, "requested": plan.needs_compaction}))
-        return ContextPatch(invocation=tuple(operations), session=(
-            ContextOperation.set("agent_conversation", plan.preparation.conversation.model_dump(mode="json")),) if changed else ())
+        return ContextPatch(invocation=tuple(operations),
+            session=conversation_changes(conversation(context), plan.preparation.conversation))
 
     @hook
     def compression_input(context: InputMappingContext) -> ContextPlan:
@@ -225,13 +226,13 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
         previous = conversation(context)
         if previous.view.generation != value.base_generation or len(previous.items) != value.source_count:
             raise ValueError("Prepared Context no longer matches the Session history.")
-        updated = Conversation(items=previous.items, view=value.view, origins=previous.origins,
-            token_anchor=previous.token_anchor if previous.view == value.view else None,
-            runtime_times=previous.runtime_times if previous.view == value.view else {}, plan=previous.plan,
-            runtime_plans=previous.runtime_plans if previous.view == value.view else {})
-        return ContextPatch(invocation=(ContextOperation.set("agent.prepared", value.model_dump(mode="json")),
+        updated = previous if previous.view == value.view else previous.model_copy(update=dict(
+            view=value.view, token_anchor=None, runtime_times={}, runtime_plans={}))
+        prepared = PreparedTurn(request_id=value.request_id, model=value.request.model, tools=value.tools,
+            fingerprint=value.fingerprint, source_count=value.source_count, view_generation=value.view.generation)
+        return ContextPatch(invocation=(ContextOperation.set("agent.prepared", prepared.model_dump(mode="json")),
             ContextOperation.set("agent.request_snapshot_id", value.request.routing["agent_snapshot_id"])),
-            session=(ContextOperation.set("agent_conversation", updated.model_dump(mode="json")),))
+            session=conversation_changes(previous, updated))
 
     @hook
     async def llm_input(context: InputMappingContext) -> LLMRequest:
@@ -280,15 +281,16 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
         has_plan = PLAN_KEY in metadata
         runtime_plan = metadata.pop(PLAN_KEY, None)
         response = response.model_copy(update={"provider_metadata": metadata})
-        prepared = restore(PreparedRequest, state(context)["prepared"])
+        prepared = restore(PreparedTurn, state(context)["prepared"])
         snapshot = await current_agent_context().execution_snapshot(context.self_handle.invocation_id)
         anchor = None
-        if (response.usage is not None and response.usage.input_tokens is not None and prepared.request.model is not None
+        if (response.usage is not None and response.usage.input_tokens is not None and prepared.model is not None
                 and state(context)["request_snapshot_id"] == snapshot.snapshot_id
                 and response_snapshot_id in (None, snapshot.snapshot_id)):
             anchor = TokenAnchor(fingerprint=prepared.fingerprint, input_tokens=response.usage.input_tokens,
-                source_count=prepared.source_count, view_generation=prepared.view.generation).model_dump(mode="json")
-        previous = conversation(context)
+                source_count=prepared.source_count, view_generation=prepared.view_generation).model_dump(mode="json")
+        original = conversation(context)
+        previous = original
         if runtime_time is not None:
             previous = previous.model_copy(update={"runtime_times": {
                 **previous.runtime_times, str(len(previous.items)): runtime_time,
@@ -305,7 +307,7 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
         operations = [ContextOperation.set("agent.response", response.model_dump(mode="json"))]
         if options.user_events:
             operations.append(ContextOperation.set("agent.response_id", OperatorCallContext.current().occurrence_id))
-        return ContextPatch(session=(ContextOperation.set("agent_conversation", updated.model_dump(mode="json")),),
+        return ContextPatch(session=conversation_changes(original, updated),
             invocation=tuple(operations))
 
     @hook
@@ -313,7 +315,7 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
         if options.max_rounds is not None and state(context).get("rounds", 0) + 1 >= options.max_rounds:
             raise ValueError("Agent round limit reached before dispatching Tools that cannot be consumed.")
         return ToolBranchInput(response=restore(LLMResponse, state(context)["response"]),
-            prepared=restore(PreparedRequest, state(context)["prepared"]))
+            prepared=restore(PreparedTurn, state(context)["prepared"]))
 
     async def branch(value: ToolBranchInput) -> ToolBranchResult:
         return await branch_tools(value)
@@ -324,7 +326,7 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
             raise ValueError("Tool results require a recorded LLM Tool round.")
         calls = {call.call_id: call for call in restore(LLMResponse, state(context)["response"]).tool_calls}
         expected = set(calls)
-        prepared = restore(PreparedRequest, state(context)["prepared"])
+        prepared = restore(PreparedTurn, state(context)["prepared"])
         plan_tools = {item.name for item in prepared.tools if item.updates_plan}
         operations, seen = [], set()
         for result in results:
@@ -531,10 +533,12 @@ def agent_workflow(*, options: AgentWorkflowOptions | None = None,
              stream=Stream(BranchReducer()) if options.user_events else None,
              input_mapping=branch_input, output_binding=branch_binding),
         Node("tool_execute", dispatch, input_mapping=allow_input, output_binding=results_binding,
-             map=Map(max_parallelism=options.max_parallelism), stream=dispatch_stream),
+             map=Map(max_parallelism=options.max_parallelism), stream=dispatch_stream,
+             recovery_mode=Recovery(reuse_completed_calls=True)),
         Node("wait_approval", Wait(AgentApprovalRequest, AgentApprovalResponse), input_mapping=approval_input),
         Node("tool_execute_approved", dispatch, input_mapping=approved_input, output_binding=results_binding,
-             map=Map(max_parallelism=options.max_parallelism), stream=dispatch_stream),
+             map=Map(max_parallelism=options.max_parallelism), stream=dispatch_stream,
+             recovery_mode=Recovery(reuse_completed_calls=True)),
         node("complete_round", complete, input_mapping=complete_input, output_binding=complete_binding),
         node("finish", finish, input_mapping=finish_input),
     ]

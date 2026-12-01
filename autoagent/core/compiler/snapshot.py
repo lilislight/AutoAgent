@@ -193,6 +193,7 @@ def workflow_semantic_definition(
                 "recovery": {
                     "mode": node.recovery_mode.mode,
                     "max_attempts": node.recovery_mode.max_attempts,
+                    **({"reuse_completed_calls": True} if node.recovery_mode.reuse_completed_calls else {}),
                 },
                 **({"timeout": asdict(node.timeout)} if node.timeout is not None else {}),
                 "retry": asdict(node.retry) if node.retry is not None else None,

@@ -75,7 +75,7 @@ class PayloadRetentionTests(unittest.TestCase):
             event = RuntimeEvent.from_record(original.to_record())
             after = StateReducer().apply(state, event)
             validate_runtime_state(after)
-            index = index.advance(state, after, event.delta)
+            index = index.advance(state, after, event.delta.operations)
             rebuilt = ExecutionIndex(after)
             self.assertEqual(index.output_consumers, rebuilt.output_consumers)
             self.assertEqual(index.calls_by_occurrence, rebuilt.calls_by_occurrence)
@@ -185,7 +185,7 @@ class PayloadRetentionTests(unittest.TestCase):
             app.invoke(workflow, {'value': 0, 'blob': ''}, session_id='ack')
         repository = app._repository
         before = repository.state('ack')
-        event, candidate = repository._pending['ack']
+        event, candidate, _ = repository._pending['ack']
         self.assertIsNotNone(before.invocation.scheduler.occurrences['a@root'].output)
         self.assertIsNone(candidate.invocation.scheduler.occurrences['a@root'].output)
         self.assertEqual(repository.execution_index('ack').output_consumers, ExecutionIndex(before).output_consumers)
@@ -272,7 +272,7 @@ class PayloadRetentionTests(unittest.TestCase):
         for original in sink.events:
             event = RuntimeEvent.from_record(original.to_record())
             after = StateReducer().apply(state, event)
-            index = index.advance(state, after, event.delta)
+            index = index.advance(state, after, event.delta.operations)
             self.assertEqual(index.output_consumers, ExecutionIndex(after).output_consumers)
             state = after
             if event.event_name != 'node_occurrence.completed':

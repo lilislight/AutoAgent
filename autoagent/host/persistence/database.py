@@ -21,6 +21,7 @@ from .timeline import TimelineQueries
 from .writer import Writer
 from .datasets import TraceDatasets
 from .watching import TraceHeads
+from .storage import RuntimeObservation
 
 
 class DatabaseSink:
@@ -126,8 +127,24 @@ class DatabaseSink:
     async def append(self, event: RuntimeEvent) -> None:
         await self.append_runtime_event(event)
 
+    async def append_state(self, event, state, previous, operations) -> None:
+        """Commit materialized recovery State and its lightweight observation together."""
+        from autoagent.core.runtime.recovery_state import state_records
+        await self.append_runtime_event(event, recovery=state_records(event, state, previous, operations=operations),
+                                        operations=operations)
+
+    async def read_runtime_state(self, session_id):
+        """Load one committed Session position without reading Runtime Events."""
+        from .recovery_state import read_state
+
+        async def load():
+            async with self._queries.view(control=True) as (conn, _, _, _):
+                return await read_state(self._writer.storage, conn, session_id)
+
+        return await self._writer.run(load)
+
     async def append_runtime_event(
-        self, event: RuntimeEvent, *, operator_definition_id: str | None = None
+        self, event: RuntimeEvent, *, operator_definition_id: str | None = None, recovery=None, operations=None
     ) -> int:
         """Accept an Event and return its retained byte charge for Host accounting."""
         if not isinstance(event, RuntimeEvent):
@@ -137,10 +154,11 @@ class DatabaseSink:
             raise ValueError("Only CallStarted/CapabilityResolved can carry Operator bindings.")
         # Local admission uses the same owned queue as the Writer. Unregistered
         # bindings and cold/history checks still use its asynchronous slow path.
+        value = event if recovery is None else RuntimeObservation.capture(event, recovery, operations)
         binding = operator_definition_id
         size = self._writer.try_accept(
-            "runtime_event", event.id, event, binding=binding,
-            strict_binding=operator_definition_id is not None,
+            "runtime_event", event.id, value, binding=binding,
+            strict_binding=operator_definition_id is not None, recovery=recovery,
         )
         if size is not None:
             return size
@@ -159,9 +177,10 @@ class DatabaseSink:
             return await self._writer.accept(
                 "runtime_event",
                 event.id,
-                event,
+                value,
                 binding=binding,
                 strict_binding=operator_definition_id is not None,
+                recovery=recovery,
             )
 
         return await self._writer.run(accept)
@@ -234,19 +253,23 @@ class DatabaseSink:
             raise ValueError("pinned must be a boolean.")
         if keep_latest is not None and (type(keep_latest) is not int or keep_latest < 1):
             raise ValueError("keep_latest must be a positive integer.")
-        if reason not in ("automatic", "manual", "unload", "shutdown", "import"):
+        if reason not in ("automatic", "manual", "unload", "shutdown", "import", "debug_start"):
             raise ValueError("Unknown Checkpoint creation reason.")
 
         async def save():
             async with self._checkpoint_lock():
                 identity = checkpoint_key(checkpoint)
+                root = next(member.state.invocation for member in checkpoint.sessions
+                            if member.session_id == checkpoint.root_session_id)
+                require_recovery = reason == 'manual' and root is not None and root.status != 'completed'
                 exists = await self._checkpoints.exists(identity)
                 if not exists:
-                    # Validate ownership and causal closure only for new versions.
-                    await self._writer.cpu(lambda: RuntimeGraphCheckpoint.from_record(checkpoint.to_record()))
+                    # The typed Checkpoint already validated ownership and causal closure.
+                    await self._writer.cpu(checkpoint.verify_cached_digests)
                     await self._writer.accept("checkpoint", identity, checkpoint, anchor=anchor, durable=True)
                 await self._maintenance.run(
-                    self._checkpoints.configure, identity, pinned, reason if not exists else None, keep_latest
+                    self._checkpoints.configure, identity, pinned, reason if not exists or reason == 'debug_start' else None,
+                    keep_latest, require_recovery,
                 )
                 return identity
         return await self._writer.run(save)
@@ -264,12 +287,27 @@ class DatabaseSink:
     async def read_checkpoint_position(self, session_id, sequence, *, full_history=False):
         return await self._writer.run(self._checkpoints.historical_bundle, session_id, sequence, full_history=full_history)
 
-    async def initialize_fork(self, events):
+    async def initialize_fork(self, events, *, recording_mode='debug'):
         """Admit the entire new ownership graph in one durable transaction."""
         from types import SimpleNamespace
         from .storage import prepare
         entries = [SimpleNamespace(kind='runtime_event', identity=e.id, value=e,
-            binding=None, anchor=False) for e in events]
+            binding=None, anchor=False, recovery=None) for e in events]
+        if recording_mode == 'standard':
+            from autoagent.core.runtime import RuntimeState, StateReducer
+            from autoagent.core.runtime.recovery_state import state_records
+
+            def materialize():
+                reducer, states = StateReducer(), {}
+                for entry in entries:
+                    event = entry.value
+                    before = states.get(event.session_id, RuntimeState())
+                    after = reducer.apply(before, event)
+                    entry.recovery = state_records(event, after, before)
+                    entry.value = RuntimeObservation.capture(event, entry.recovery)
+                    states[event.session_id] = after
+
+            await self._writer.run(self._writer.cpu, materialize)
         async def write(conn):
             # prepare() is batch bounded; every batch still belongs to this one
             # transaction. A conflict cannot leave a partially admitted family.

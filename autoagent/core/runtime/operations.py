@@ -183,6 +183,11 @@ def _decode_operation_value(path: tuple[PathToken, ...], value: object) -> objec
         decoder = collections[path[-2]]
     elif len(path) == 3 and path[:2] == ("invocation", "child_plans"):
         decoder = collections["child_plans"]
+    elif len(path) == 5 and path[:2] == ("invocation", "child_plans") and path[3] == "units":
+        decoder = model._child_unit_from_record
+    elif path == ("invocation", "child_plans"):
+        return model.runtime_mapping({key: model._child_plan_from_record(item)
+                                      for key, item in _encode_runtime(value).items()})
     # These are domain fields only at their schema paths, not user data keys.
     execution = len(path) >= 5 and path[:3] == ("invocation", "scheduler", "occurrences")
     call = len(path) == 5 and path[:3] == ("invocation", "scheduler", "operator_calls")
@@ -228,7 +233,10 @@ class _PathEdit:
         elif isinstance(original, Mapping):
             self.kind = "mapping"
             self.values = MapEdit(original) if isinstance(original, ChunkedMap) or len(original) >= 512 else dict(original)
-        elif isinstance(original, (tuple, ChunkedUnits)):
+        elif isinstance(original, ChunkedUnits):
+            self.kind = "units"
+            self.values = {}
+        elif isinstance(original, tuple):
             self.kind = "tuple"
             self.values = list(original)
         else:
@@ -236,30 +244,35 @@ class _PathEdit:
 
     def apply(self, path: tuple[PathToken, ...], operation: StateOperation) -> None:
         token, *rest = path
-        if self.kind == "tuple":
+        if self.kind in ("tuple", "units"):
             if not isinstance(token, int) or isinstance(token, bool) or token < 0:
                 raise RuntimeTransitionError("STATE_PATH_INVALID", "Tuple path requires a non-negative index.")
-            exists = token < len(self.values)
+            exists = token < len(self.original if self.kind == "units" else self.values)
         else:
             if not isinstance(token, str):
                 raise RuntimeTransitionError("STATE_PATH_INVALID", "Object path requires a string.")
+            if self.kind == "revisions":
+                from .state import _context_path_from_key
+                token = _context_path_from_key(token)
             exists = token in self.values
         if rest:
             if not exists:
                 raise RuntimeTransitionError("STATE_PATH_MISSING", "State path is missing.")
-            child = self.values[token]
+            child = self.values.get(token, self.original[token]) if self.kind == "units" else self.values[token]
             if not isinstance(child, _PathEdit):
                 child = _PathEdit(child)
+                if self.kind == 'object' and token == 'context_path_revisions':
+                    child.kind = "revisions"
                 self.values[token] = child
                 self.dirty.add(token)
             child.apply(tuple(rest), operation)
             return
-        if self.kind == "object":
+        if self.kind in ("object", "units"):
             if not exists or operation.op != "replace":
                 raise RuntimeTransitionError("STATE_PATH_INVALID", "Typed fields must be replaced.")
         elif operation.op != "add" and not exists:
             raise RuntimeTransitionError("STATE_PATH_MISSING", "State path is missing.")
-        elif self.kind == "mapping" and operation.op == "add" and exists:
+        elif self.kind in ("mapping", "revisions") and operation.op == "add" and exists:
             raise RuntimeTransitionError("STATE_PATH_EXISTS", "State path already exists.")
         if self.kind == "tuple" and operation.op == "add":
             if token > len(self.values):
@@ -278,6 +291,11 @@ class _PathEdit:
     def finish(self) -> object:
         if self.kind == "tuple":
             return tuple(value.finish() if isinstance(value, _PathEdit) else value for value in self.values)
+        if self.kind == "units":
+            result = self.original
+            for index, value in self.values.items():
+                result = result.replace_at(index, value.finish() if isinstance(value, _PathEdit) else value)
+            return result
         for key in self.dirty:
             value = self.values[key]
             if isinstance(value, _PathEdit):
@@ -289,10 +307,14 @@ class _PathEdit:
 
 def apply_runtime_delta(state, delta: StateDelta):
     """Apply ordered typed operations, copying each changed ancestor once."""
-    if not delta.operations:
+    return apply_runtime_operations(state, delta.operations)
+
+
+def apply_runtime_operations(state, operations):
+    if not operations:
         return state
     candidate = _PathEdit(state)
-    for operation in delta.operations:
+    for operation in operations:
         if operation.path[0] not in {"session", "invocation"}:
             raise RuntimeTransitionError("STATE_EVENT_METADATA_MUTATION", "Delta cannot mutate Event metadata.")
         candidate.apply(operation.path, operation)

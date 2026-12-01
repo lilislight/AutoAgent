@@ -26,7 +26,7 @@ class LocalForkCliTests(ProjectFixture,unittest.TestCase):
         self.environ.start()
         async def seed():
             async with AutoAgentHost.from_project(self.root) as host:
-                self.ref=await host.execute('cli-approval',{'text':'source'},entry_node_id='ask')
+                self.ref=await host.execute('cli-approval',{'text':'source'},entry_node_id='ask',recording_mode='debug')
                 await host.join(self.ref)
                 await host._persistence.flush()
                 self.sequence=(await host.list_execution_events(self.ref.invocation_id,names=['node_occurrence.waiting'])).items[0]['sequence']
@@ -72,7 +72,7 @@ class RemoteForkCliTests(ProjectFixture,unittest.IsolatedAsyncioTestCase):
         self.environ.start()
         self.stack=AsyncExitStack()
         self.host=await self.stack.enter_async_context(AutoAgentHost.from_project(self.root))
-        self.ref=await self.host.execute('cli-approval',{'text':'source'},entry_node_id='ask')
+        self.ref=await self.host.execute('cli-approval',{'text':'source'},entry_node_id='ask',recording_mode='debug')
         await self.host.join(self.ref)
         await self.host._persistence.flush()
         self.sequence=(await self.host.list_execution_events(self.ref.invocation_id,names=['node_occurrence.waiting'])).items[0]['sequence']

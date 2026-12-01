@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections import deque
@@ -29,6 +30,11 @@ from .schema import meta
 from .storage import Storage, prepare
 
 
+log = logging.getLogger(__name__)
+RECOVERY_ARTIFACT_SWEEP_BYTES = 1024 * 1024
+RECOVERY_ARTIFACT_IDLE_SECONDS = 5
+
+
 @dataclass(slots=True)
 class Entry:
     kind: str
@@ -40,6 +46,7 @@ class Entry:
     objects: dict
     done: Future
     accepted_at: float
+    recovery: object = None
 
 
 OBSERVABLE_EVENTS = frozenset({
@@ -168,7 +175,7 @@ class Writer:
                 await asyncio.sleep(0)
         return objects
 
-    def try_accept(self, kind, identity, value, *, binding=None, strict_binding=False):
+    def try_accept(self, kind, identity, value, *, binding=None, strict_binding=False, recovery=None):
         """Accept cache-proven Events locally; a miss uses serialized SQL admission."""
         if self.config.mode != "buffered" or not self._startup.done():
             return None
@@ -185,38 +192,13 @@ class Writer:
                 binding = self.operator_bindings.get(value.payload.operator_id)
             existing = self.pending_by_identity.get((kind, identity))
             if existing is not None:
-                if existing.value is value and (not strict_binding or existing.binding == binding):
+                if existing.value is value and existing.recovery is recovery and (not strict_binding or existing.binding == binding):
                     return sum(size for _, size in existing.objects.values())
                 return None
-            if self.storage.identities.may_contain(kind, identity):
+            if not self._cached_fresh_stream(kind, identity, value, binding):
                 return None
-            stream_key = self._stream_key(kind, value)
-            tail = self.pending_tails.get(stream_key)
-            if tail is not None:
-                latest = tail.value.sequence
-            elif kind == "runtime_event":
-                row = self.storage.metadata_cache.get(('sessions', (value.session_id,)))
-                if row is None:
-                    return None
-                latest = row['durable_sequence']
-            else:
-                latest = self.storage.metadata_cache.get(('user_event_tail', (value.invocation_id,)))
-                if latest is None:
-                    return None
-            if value.sequence != latest + 1:
-                raise ConflictError(f"Expected stream sequence {latest + 1}, got {value.sequence}.")
-            if kind == 'runtime_event':
-                revision = getattr(value.payload, 'workflow_revision_id', None)
-                if revision and self.storage.metadata_cache.get(('definition_header', ('workflow_revision', revision))) is None:
-                    return None
-                if binding:
-                    definition = self.storage.metadata_cache.get(('definition_header', ('operator_definition', binding)))
-                    if definition is None:
-                        return None
-                    if definition['operator_id'] != value.payload.operator_id:
-                        raise ConflictError("Operator binding must match a durably registered implementation.")
             objects = {}
-            for key, item, size in retained_entries((value,)):
+            for key, item, size in retained_entries((value,) if recovery is None else (value, recovery)):
                 objects[key] = (item, size)
                 # Large graphs use cooperative accounting on the Writer loop.
                 if len(objects) > 512:
@@ -226,11 +208,42 @@ class Writer:
                 raise CapacityError("One record exceeds queue_bytes; raise the explicit budget.")
             if not self._fits(objects):
                 return None
-            self._enqueue(kind, identity, value, binding, False, objects, False)
+            self._enqueue(kind, identity, value, binding, False, objects, False, recovery)
             if not self._wake_scheduled:
                 self._wake_scheduled = True
                 self.loop.call_soon_threadsafe(self._wake)
             return record_size
+
+    def _cached_fresh_stream(self, kind, identity, value, binding):
+        """Prove identity, sequence and definitions from the accepted frontier."""
+        if self.storage.identities.may_contain(kind, identity):
+            return False
+        stream_key = self._stream_key(kind, value)
+        tail = self.pending_tails.get(stream_key)
+        if tail is not None:
+            latest = tail.value.sequence
+        elif kind == "runtime_event":
+            row = self.storage.metadata_cache.get(('sessions', (value.session_id,)))
+            if row is None:
+                return False
+            latest = row['durable_sequence']
+        else:
+            latest = self.storage.metadata_cache.get(('user_event_tail', (value.invocation_id,)))
+            if latest is None:
+                return False
+        if value.sequence != latest + 1:
+            raise ConflictError(f"Expected stream sequence {latest + 1}, got {value.sequence}.")
+        if kind == 'runtime_event':
+            revision = getattr(value.payload, 'workflow_revision_id', None)
+            if revision and self.storage.metadata_cache.get(('definition_header', ('workflow_revision', revision))) is None:
+                return False
+            if binding:
+                definition = self.storage.metadata_cache.get(('definition_header', ('operator_definition', binding)))
+                if definition is None:
+                    return False
+                if definition['operator_id'] != value.payload.operator_id:
+                    raise ConflictError("Operator binding must match a durably registered implementation.")
+        return True
 
     def _wake(self):
         with self.queue_lock:
@@ -244,11 +257,11 @@ class Writer:
         added = sum(size for key, (_, size) in objects.items() if key not in self.objects)
         return self.pending_count < self.config.queue_count and self.retained + added <= self.config.queue_bytes
 
-    def _enqueue(self, kind, identity, value, binding, anchor, objects, durable):
+    def _enqueue(self, kind, identity, value, binding, anchor, objects, durable, recovery):
         """Caller owns queue_lock; retain ownership until the transaction commits."""
         self.accepted_ticket += 1
         entry = Entry(kind, identity, value, binding, anchor, self.accepted_ticket,
-                      objects, Future(), time.monotonic())
+                      objects, Future(), time.monotonic(), recovery)
         self.pending.append(entry)
         self.pending_by_identity[(kind, identity)] = entry
         stream_key = self._stream_key(kind, value)
@@ -276,12 +289,13 @@ class Writer:
         anchor=False,
         durable=False,
         strict_binding=False,
+        recovery=None,
     ):
         self.check_open()
         # Serial admission preserves order even when measuring large shared values.
         async with self.admission:
             self.check_open()
-            objects = await self._account(value)
+            objects = await self._account(value if recovery is None else (value, recovery))
             record_size = sum(size for _, size in objects.values())
             if record_size > self.config.queue_bytes:
                 raise CapacityError(
@@ -300,108 +314,122 @@ class Writer:
                     )
                     or strict_binding
                     and existing.binding != binding
+                    or existing.recovery != recovery
+                    or recovery is not None and previous_value.light != value.light
                 ):
                     raise ConflictError("Pending immutable identity conflicts.")
                 self.check_open()
                 completion = existing.done
             else:
-                stream_key = self._stream_key(kind, value)
-                tail = self.pending_tails.get(stream_key)
-                # Admission excludes new producers, but commits may remove the
-                # tail during SQL awaits. Keep its accepted sequence as a value.
-                pending_sequence = tail.value.sequence if tail else None
-                tail = None
-                checkpoint_frontiers = (
-                    self._checkpoint_frontiers(value, anchor)
-                    if kind == "checkpoint" else None
-                )
-                async with AsyncExitStack() as locks:
-                    # WAL/MVCC reads continue during a commit. Only SQLite's
-                    # single in-memory connection requires mutation serialization.
-                    if self.storage.memory:
-                        await locks.enter_async_context(self.mutation)
-                    async with self.storage.engine.connect() as conn:
-                        header = await self.storage.source_header(conn, kind, identity)
-                        if header is not None:
-                            stored = await self.storage.source(conn, kind, identity)
-                            if not await self.cpu(
-                                lambda: (
-                                    canonical(stored) == canonical(value.to_record())
-                                )
-                            ):
-                                raise ConflictError(
-                                    "Stored immutable identity conflicts."
-                                )
-                            if kind == "runtime_event":
-                                if (
-                                    strict_binding
-                                    and header["operator_definition_id"] != binding
+                # Standard frequently queues shared State too large for local
+                # accounting. The same frontier proof still avoids a SQL read.
+                if recovery is None or not self._cached_fresh_stream(kind, identity, value, binding):
+                    stream_key = self._stream_key(kind, value)
+                    tail = self.pending_tails.get(stream_key)
+                    # Admission excludes new producers, but commits may remove the
+                    # tail during SQL awaits. Keep its accepted sequence as a value.
+                    pending_sequence = tail.value.sequence if tail else None
+                    tail = None
+                    checkpoint_frontiers = (
+                        self._checkpoint_frontiers(value, anchor)
+                        if kind == "checkpoint" else None
+                    )
+                    async with AsyncExitStack() as locks:
+                        # WAL/MVCC reads continue during a commit. Only SQLite's
+                        # single in-memory connection requires mutation serialization.
+                        if self.storage.memory:
+                            await locks.enter_async_context(self.mutation)
+                        async with self.storage.engine.connect() as conn:
+                            header = await self.storage.source_header(conn, kind, identity)
+                            if header is not None:
+                                stored = await self.storage.source(conn, kind, identity)
+                                if not await self.cpu(
+                                    lambda: (
+                                        canonical(stored) == canonical(value.to_record())
+                                    )
                                 ):
                                     raise ConflictError(
-                                        "Historical Operator binding conflicts."
+                                        "Stored immutable identity conflicts."
                                     )
-                            self.check_open()
-                            return record_size
-                        if kind in ("runtime_event", "user_event"):
-                            field = (
-                                "session_id"
-                                if kind == "runtime_event"
-                                else "invocation_id"
-                            )
-                            stream = getattr(value, field)
-                            if pending_sequence is not None:
-                                latest = pending_sequence
-                            elif kind == "runtime_event":
-                                sess = await self.storage.writer_row(
-                                    conn, "sessions", columns=("durable_sequence",), session_id=stream
+                                if kind == "runtime_event":
+                                    if (header['state_digest'] is not None) != (recovery is not None):
+                                        raise ConflictError('Stored Event recording mode conflicts.')
+                                    if recovery is not None:
+                                        from .recovery_state import prepare_state
+                                        fingerprint = (await self.cpu(prepare_state, recovery)).digest
+                                        if header['state_digest'] != fingerprint:
+                                            raise ConflictError('Stored recovery State conflicts.')
+                                        if header['observation_text'] != await self.cpu(value.observation_text):
+                                            raise ConflictError('Stored Event observation conflicts.')
+                                    if (
+                                        strict_binding
+                                        and header["operator_definition_id"] != binding
+                                    ):
+                                        raise ConflictError(
+                                            "Historical Operator binding conflicts."
+                                        )
+                                self.check_open()
+                                return record_size
+                            if kind in ("runtime_event", "user_event"):
+                                field = (
+                                    "session_id"
+                                    if kind == "runtime_event"
+                                    else "invocation_id"
                                 )
-                                latest = (sess or {}).get("durable_sequence", 0)
-                            else:
-                                key = ('user_event_tail', (stream,))
-                                latest = self.storage.metadata_cache.get(key)
-                                if latest is None:
-                                    table = meta.tables["user_events"]
-                                    latest = (await conn.scalar(select(table.c.sequence)
-                                        .where(table.c.invocation_id == stream)
-                                        .order_by(table.c.sequence.desc()).limit(1))) or 0
-                                    self.storage.metadata_cache.put(key, latest)
-                            if value.sequence != latest + 1:
-                                raise ConflictError(
-                                    f"Expected {field} sequence {latest + 1}, got {value.sequence}."
+                                stream = getattr(value, field)
+                                if pending_sequence is not None:
+                                    latest = pending_sequence
+                                elif kind == "runtime_event":
+                                    sess = await self.storage.writer_row(
+                                        conn, "sessions", columns=("durable_sequence",), session_id=stream
+                                    )
+                                    latest = (sess or {}).get("durable_sequence", 0)
+                                else:
+                                    key = ('user_event_tail', (stream,))
+                                    latest = self.storage.metadata_cache.get(key)
+                                    if latest is None:
+                                        table = meta.tables["user_events"]
+                                        latest = (await conn.scalar(select(table.c.sequence)
+                                            .where(table.c.invocation_id == stream)
+                                            .order_by(table.c.sequence.desc()).limit(1))) or 0
+                                        self.storage.metadata_cache.put(key, latest)
+                                if value.sequence != latest + 1:
+                                    raise ConflictError(
+                                        f"Expected {field} sequence {latest + 1}, got {value.sequence}."
+                                    )
+                                revision = (
+                                    getattr(value.payload, "workflow_revision_id", None)
+                                    if kind == "runtime_event"
+                                    else None
                                 )
-                            revision = (
-                                getattr(value.payload, "workflow_revision_id", None)
-                                if kind == "runtime_event"
-                                else None
-                            )
-                            if revision and not await self.storage.definition_header(
-                                conn, "workflow_revision", revision
-                            ):
-                                raise ConflictError(
-                                    "Workflow revision must be durably registered first."
-                                )
-                            if binding:
-                                definition = await self.storage.definition_header(
-                                    conn, "operator_definition", binding
-                                )
-                                if (
-                                    not definition
-                                    or definition["operator_id"]
-                                    != value.payload.operator_id
+                                if revision and not await self.storage.definition_header(
+                                    conn, "workflow_revision", revision
                                 ):
                                     raise ConflictError(
-                                        "Operator binding must match a durably registered implementation."
+                                        "Workflow revision must be durably registered first."
                                     )
-                        elif kind == "checkpoint":
-                            await self._validate_checkpoint(
-                                conn, value, anchor, *checkpoint_frontiers
-                            )
+                                if binding:
+                                    definition = await self.storage.definition_header(
+                                        conn, "operator_definition", binding
+                                    )
+                                    if (
+                                        not definition
+                                        or definition["operator_id"]
+                                        != value.payload.operator_id
+                                    ):
+                                        raise ConflictError(
+                                            "Operator binding must match a durably registered implementation."
+                                        )
+                            elif kind == "checkpoint":
+                                await self._validate_checkpoint(
+                                    conn, value, anchor, *checkpoint_frontiers
+                                )
                 async with self.condition:
                     while True:
                         self.check_open()
                         with self.queue_lock:
                             if self._fits(objects):
-                                completion = self._enqueue(kind, identity, value, binding, anchor, objects, durable)
+                                completion = self._enqueue(kind, identity, value, binding, anchor, objects, durable, recovery)
                                 break
                         await self.condition.wait()
                     self.condition.notify_all()
@@ -547,12 +575,44 @@ class Writer:
             if not selected.isdisjoint(identities):
                 self.execution_watches[token] = selected, revision + 1
 
+    async def _wait_for_write(self):
+        async with self.condition:
+            def ready():
+                return self.pending or self.state != 'open'
+
+            if self.storage.recovery_artifact_bytes >= RECOVERY_ARTIFACT_SWEEP_BYTES:
+                try:
+                    await asyncio.wait_for(self.condition.wait_for(ready), RECOVERY_ARTIFACT_IDLE_SECONDS)
+                except TimeoutError:
+                    return False
+            else:
+                await self.condition.wait_for(ready)
+        return True
+
+    async def _sweep_recovery_artifacts(self):
+        """Reclaim replaced values after the Writer has been idle."""
+        from .maintenance import Maintenance
+
+        async with self.mutation:
+            if self.pending or self.state != 'open':
+                return
+            try:
+                async with self.storage.transaction() as conn:
+                    if not self.storage.sqlite:
+                        await conn.execute(select(meta.tables['persistence_meta'].c.id).with_for_update())
+                    count = await Maintenance(self).gc(conn)
+                self.storage.recovery_artifact_bytes = 0
+                if count:
+                    self.storage.metadata_cache.clear()
+            except DBAPIError:
+                log.warning('Could not collect unused recovery Artifacts during Writer idle time', exc_info=True)
+
     async def _worker(self):
         while True:
+            if not await self._wait_for_write():
+                await self._sweep_recovery_artifacts()
+                continue
             async with self.condition:
-                await self.condition.wait_for(
-                    lambda: self.pending or self.state != "open"
-                )
                 if not self.pending:
                     return
                 with self.queue_lock:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 from .errors import RuntimeTransitionError
@@ -15,7 +14,7 @@ DurableValue: TypeAlias = object
 
 @dataclass(frozen=True, slots=True)
 class ContextOperation:
-    operation: Literal["set", "delete"]
+    operation: Literal["set", "delete", "extend", "replace_at"]
     path: tuple[str, ...]
     value: object | None = None
 
@@ -23,6 +22,8 @@ class ContextOperation:
         if not isinstance(self.operation, str) or self.operation not in {
             "set",
             "delete",
+            "extend",
+            "replace_at",
         }:
             raise ValueError(f"Unknown Context operation {self.operation!r}.")
         if not isinstance(self.path, tuple) or not self.path or any(
@@ -31,6 +32,13 @@ class ContextOperation:
             raise ValueError("Context path cannot be empty.")
         if self.operation == "delete" and self.value is not None:
             raise ValueError("Delete Context operation cannot carry a value.")
+        if self.operation == "extend" and not isinstance(self.value, (tuple, list)):
+            raise TypeError("Extend Context operation requires an array of values.")
+        if self.operation == "replace_at" and (
+            not isinstance(self.value, (tuple, list)) or len(self.value) != 2
+            or type(self.value[0]) is not int or self.value[0] < 0
+        ):
+            raise TypeError("Replace-at Context operation requires a non-negative array index and a value.")
 
     @classmethod
     def set(
@@ -41,6 +49,14 @@ class ContextOperation:
     @classmethod
     def delete(cls, path: str | tuple[str, ...]) -> "ContextOperation":
         return cls("delete", _path(path))
+
+    @classmethod
+    def extend(cls, path: str | tuple[str, ...], values: tuple | list) -> "ContextOperation":
+        return cls("extend", _path(path), values)
+
+    @classmethod
+    def replace_at(cls, path: str | tuple[str, ...], index: int, value: object) -> "ContextOperation":
+        return cls("replace_at", _path(path), (index, value))
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,34 +84,9 @@ def apply_context_operation(
         raise RuntimeTransitionError(
             "CONTEXT_NOT_MAPPING", "Runtime Context must be a mapping."
         )
-    return _apply_mapping(context, operation.path, operation)
-
-
-def _apply_mapping(
-    context: Mapping[str, DurableValue],
-    path: tuple[str, ...],
-    operation: ContextOperation,
-) -> DurableValue:
-    updated = dict(context)
-    key = path[0]
-    if len(path) == 1:
-        if operation.operation == "set":
-            from .runtime.values import freeze
-
-            updated[key] = freeze(operation.value)
-        else:
-            updated.pop(key, None)
-        return MappingProxyType(updated)
-    child = context.get(key)
-    if child is None:
-        child = MappingProxyType({})
-    if not isinstance(child, Mapping):
-        raise RuntimeTransitionError(
-            "CONTEXT_PATH_NOT_MAPPING",
-            f"Context path component {key!r} is not a mapping.",
-        )
-    updated[key] = _apply_mapping(child, path[1:], operation)
-    return MappingProxyType(updated)
+    edit = _ContextEdit(context)
+    edit.apply(operation)
+    return edit.finish()
 
 
 def _path(value: str | tuple[str, ...]) -> tuple[str, ...]:
@@ -132,7 +123,7 @@ class _ContextEdit:
             if child is None:
                 value = current.values.get(key)
                 if value is None:
-                    value = MappingProxyType({})
+                    value = {}
                 if not isinstance(value, Mapping):
                     raise RuntimeTransitionError('CONTEXT_PATH_NOT_MAPPING', f'Context path component {key!r} is not a mapping.')
                 child = _ContextEdit(value)
@@ -142,6 +133,17 @@ class _ContextEdit:
         current.children.pop(key, None)
         if operation.operation == 'set':
             current.values[key] = freeze(operation.value)
+        elif operation.operation == 'extend':
+            existing = current.values.get(key, ())
+            if not isinstance(existing, tuple):
+                raise RuntimeTransitionError('CONTEXT_PATH_NOT_ARRAY', 'Context extend requires an array.')
+            current.values[key] = (*existing, *freeze(operation.value))
+        elif operation.operation == 'replace_at':
+            existing = current.values.get(key)
+            index, value = operation.value
+            if not isinstance(existing, tuple) or index >= len(existing):
+                raise RuntimeTransitionError('CONTEXT_PATH_NOT_ARRAY', 'Context replacement requires an existing array index.')
+            current.values[key] = (*existing[:index], freeze(value), *existing[index + 1:])
         else:
             current.values.pop(key, None)
 

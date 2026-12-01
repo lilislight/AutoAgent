@@ -4,7 +4,7 @@ import time
 from uuid import uuid4
 
 from sqlalchemy import CheckConstraint, Index, LargeBinary, MetaData, Table, delete, insert, select, text, update
-from sqlalchemy import case, func, tuple_
+from sqlalchemy import JSON, case, cast, func, or_, tuple_, type_coerce
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -223,28 +223,40 @@ class ApplicationContextStorage:
         return " ".join(message.split())[:100] or None
 
     async def completed_tool_results(self, sid, current_iid):
-        invocations, nodes, calls = (meta.tables[name] for name in ("invocations", "node_executions", "operator_calls"))
+        from autoagent.host.persistence.recovery_state import state_field
+
+        invocations, events = (meta.tables[name] for name in ('invocations', 'runtime_events'))
         engine = self.writer.storage.query_engine or self.writer.storage.engine
         async with engine.connect() as conn:
-            previous = await conn.scalar(select(invocations.c.invocation_id).where(
+            previous_row = (await conn.execute(select(invocations.c.invocation_id, invocations.c.recording_mode).where(
                 invocations.c.session_id == sid, invocations.c.invocation_id != current_iid,
-                invocations.c.started_at_us.is_not(None)).order_by(invocations.c.started_at_us.desc()).limit(1))
-            if previous is None:
+                invocations.c.started_at_us.is_not(None)).order_by(invocations.c.started_at_us.desc()).limit(1))).first()
+            if previous_row is None:
                 return []
-            llm_end = await conn.scalar(select(nodes.c.completed_at_us).where(nodes.c.invocation_id == previous,
-                nodes.c.node_id == "llm_call", nodes.c.status == "completed").order_by(nodes.c.completed_at_us.desc()).limit(1))
-            if llm_end is None:
-                return []
-            rows = await conn.execute(select(calls.c.output_ref).join(nodes,
-                (calls.c.invocation_id == nodes.c.invocation_id) & (calls.c.occurrence_id == nodes.c.occurrence_id)).where(
-                calls.c.invocation_id == previous, calls.c.status == "completed", calls.c.started_at_us >= llm_end,
-                nodes.c.node_id.in_(("tool_execute", "tool_execute_approved"))).order_by(calls.c.completed_at_us))
+            previous, recording = previous_row
+            payload = type_coerce(events.c.payload_text, JSON) if conn.dialect.name == 'sqlite' else cast(events.c.payload_text, JSON)
+            call_id = payload['call_id'].as_string().label('call_id')
+            opened = select(events.c.sequence, call_id, payload['occurrence_id'].as_string().label('occurrence')).where(
+                events.c.invocation_id == previous, events.c.event_name == 'operator_call.started').cte('opened_calls')
+            finished = select(events.c.event_id, events.c.sequence, call_id).where(
+                events.c.invocation_id == previous, events.c.event_name == 'operator_call.completed').cte('finished_calls')
+            joined = opened.join(finished, opened.c.call_id == finished.c.call_id)
+            llm_end = select(func.max(finished.c.sequence)).select_from(joined).where(
+                opened.c.occurrence.startswith('llm_call@', autoescape=True)).scalar_subquery()
+            rows = await conn.execute(select(finished.c.call_id, finished.c.event_id, opened.c.occurrence).select_from(joined).where(
+                opened.c.sequence > llm_end, or_(*(opened.c.occurrence.startswith(node + '@', autoescape=True)
+                    for node in ('tool_execute', 'tool_execute_approved')))).order_by(finished.c.sequence))
             result = []
-            for row in rows:
-                if row[0] is not None:
-                    value = (await self.queries._resolve(conn, (), row[0]))["value"]
-                    if isinstance(value, dict):
-                        result.append(value)
+            for identity, event_id, occurrence in rows:
+                if recording == 'standard':
+                    reader = await state_field(self.writer.storage, conn, sid,
+                        ('retained', previous, 'operator', occurrence, 'calls', identity))
+                    value = await reader.read(('output',)) if reader else None
+                else:
+                    value = (await self.queries._resolve(conn, (),
+                        dict(kind='runtime_event', id=event_id, path=['payload', 'output'])))['value']
+                if isinstance(value, dict):
+                    result.append(value)
             return result
 
     async def remember_model(self, sid, model):

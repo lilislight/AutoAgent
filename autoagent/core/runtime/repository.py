@@ -4,17 +4,18 @@ from __future__ import annotations
 import asyncio
 from .clocks import unix_time_us
 from ._context_index import ContextRevisionIndex, planning_indexes
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from .events import RuntimeEvent, RuntimeEventPayload, RecoveryApplied, NodeCompleted, ChildInvocationPhaseChanged, NodeFailed, WaitRequested, Aggregated
 from .state import RuntimeState, ChildResult
 from ._execution_index import ExecutionIndex
 from .checkpoint import SessionCheckpoint
+from .operations import StateOperation
 from .reducer import StateReducer
 from .scheduling import SchedulerDelta
 from .transitions import TransitionPlanner
 from ..errors import RuntimeInfrastructureError, RuntimeTransitionError
-from ..sinks.runtime_events import RuntimeEventSink
+from ..sinks.runtime_events import RuntimeEventSink, RuntimeStateSink
 
 
 class RuntimeRepository:
@@ -31,15 +32,23 @@ class RuntimeRepository:
         planner: TransitionPlanner | None = None,
         reducer: StateReducer | None = None,
         sink: RuntimeEventSink | None = None,
+        state_sink: RuntimeStateSink | None = None,
+        record_delta: Callable[[str, str], bool] | None = None,
     ) -> None:
+        if sink is not None and state_sink is not None:
+            raise ValueError("Choose one Runtime persistence sink.")
+        if record_delta is not None and state_sink is None:
+            raise ValueError("Selective Delta recording requires a Runtime State sink.")
         self.planner = planner or TransitionPlanner()
         self.reducer = reducer or StateReducer()
         self.sink = sink
+        self.state_sink = state_sink
+        self.record_delta = record_delta
         self._states: dict[str, RuntimeState] = {}
         self._context_indexes = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._execution_indexes: dict[str, ExecutionIndex] = {}
-        self._pending: dict[str, tuple[RuntimeEvent, RuntimeState]] = {}
+        self._pending: dict[str, tuple[RuntimeEvent, RuntimeState, tuple[StateOperation, ...]]] = {}
 
     def state(self, session_id: str) -> RuntimeState:
         state = self._states.get(session_id)
@@ -91,25 +100,30 @@ class RuntimeRepository:
             patch = (before.invocation.scheduler.occurrences[payload.occurrence_id].execution.pending_context_patch
                      if isinstance(payload, NodeCompleted) and before.invocation is not None
                      and payload.occurrence_id in before.invocation.scheduler.occurrences else None)
+            debug = (self.state_sink is None or
+                     self.record_delta is not None and self.record_delta(session_id, payload.kind))
+            plan = self.planner.plan if debug else self.planner.plan_operations
             if patch is not None and (patch.session or patch.invocation):
                 with planning_indexes(self._context_lookups(session_id, before)):
-                    delta = self.planner.plan(
+                    planned = plan(
                         before, payload, occurred_at_us=timestamp,
                         session_id=session_id, invocation_id=invocation_id,
                         scheduler_delta=scheduler_delta, **planning_options,
                     )
             else:
-                delta = self.planner.plan(
+                planned = plan(
                     before, payload, occurred_at_us=timestamp,
                     session_id=session_id, invocation_id=invocation_id,
                     scheduler_delta=scheduler_delta, **planning_options,
                 )
+            operations = planned.operations if debug else planned
             event = RuntimeEvent(
                 session_id, before.sequence + 1, payload, invocation_id,
-                delta=delta, occurred_at_us=timestamp,
+                delta=planned if debug else None, occurred_at_us=timestamp,
             )
-            candidate = self.reducer.apply(before, event)
-            self._pending[session_id] = event, candidate
+            candidate = (self.reducer.apply(before, event) if debug else
+                         self.reducer.apply_operations(before, event, operations))
+            self._pending[session_id] = event, candidate, operations
             await self._settle_pending(session_id)
             return event
 
@@ -117,10 +131,12 @@ class RuntimeRepository:
         pending = self._pending.get(session_id)
         if pending is None:
             return
-        event, candidate = pending
+        event, candidate, operations = pending
         try:
             # External adapters must idempotently accept a repeated Event id.
-            if self.sink is not None:
+            if self.state_sink is not None:
+                await self.state_sink.append_state(event, candidate, self.state(session_id), operations)
+            elif self.sink is not None:
                 await self.sink.append(event)
         except asyncio.CancelledError:
             raise
@@ -133,7 +149,7 @@ class RuntimeRepository:
             index = self._execution_indexes.get(session_id)
             self._execution_indexes[session_id] = (
                 ExecutionIndex(candidate) if index is None
-                else index.advance(self._states[session_id], candidate, event.delta,
+                else index.advance(self._states[session_id], candidate, operations,
                     child_unit=(event.payload.creation_id, event.payload.unit_index)
                     if type(self.planner) is TransitionPlanner and isinstance(event.payload, ChildInvocationPhaseChanged)
                     else None)

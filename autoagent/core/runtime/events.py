@@ -554,6 +554,7 @@ class NodeFaulted:
     phase: str
     error: RuntimeErrorInfo
     duration_ns: int | None = None
+    failed_unit_index: int | None = None
 
 
 RuntimeEventPayload: TypeAlias = (
@@ -990,8 +991,6 @@ def _patch_from_record(value: object) -> ContextPatch:
         operation = item.get("operation")
         if not isinstance(operation, str):
             raise TypeError("Context operation must be a string.")
-        if operation not in {"set", "delete"}:
-            raise ValueError(f"Unknown Context operation {operation!r}.")
         path = item.get("path")
         if not isinstance(path, list) or not all(
             isinstance(part, str) for part in path
@@ -1062,6 +1061,8 @@ def validate_payload(payload: RuntimeEventPayload) -> None:
         _duration(payload.unit_index)
     if isinstance(payload, OperatorCallStarted):
         _duration(payload.unit_index)
+    if isinstance(payload, NodeFaulted) and payload.failed_unit_index is not None:
+        _duration(payload.failed_unit_index)
     if isinstance(payload, RoutingResolved):
         if payload.source_status not in {"complete", "error"}:
             raise ValueError("Invalid routing source status.")

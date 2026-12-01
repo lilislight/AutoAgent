@@ -46,6 +46,7 @@ class InspectionError(PersistenceError):
 @dataclass(frozen=True, slots=True)
 class PersistenceConfig:
     mode: WriteMode = "durable"
+    recording_mode: Literal['standard', 'debug'] = 'standard'
     projection_mode: Literal['transactional', 'background'] = 'transactional'
     projection_worker_enabled: bool = True
     projection_cache_enabled: bool = True
@@ -79,6 +80,8 @@ class PersistenceConfig:
     retry_delay_ms: float = 50
 
     def __post_init__(self):
+        if self.recording_mode not in ('standard', 'debug'):
+            raise ValueError('recording_mode must be standard or debug.')
         if self.projection_mode not in ('transactional', 'background'):
             raise ValueError('projection_mode must be transactional or background.')
         for name in ('projection_worker_enabled', 'projection_cache_enabled'):

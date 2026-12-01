@@ -744,18 +744,21 @@ class AutoAgentHost(WorkflowRegistration, UserEvents, OperationControls, Executi
                 session=session)
         return await self._perform(query)
 
-    async def execute(self, workflow_id, value, *, revision_id=None, session_id=None, session_context=None, entry_node_id=None):
+    async def execute(self, workflow_id, value, *, revision_id=None, session_id=None, session_context=None, entry_node_id=None, recording_mode=None):
         return await self._execute(workflow_id, value, revision_id=revision_id, session_id=session_id,
-            session_context=session_context, entry_node_id=entry_node_id)
+            session_context=session_context, entry_node_id=entry_node_id, recording_mode=recording_mode)
 
-    async def execute_json(self, workflow_id, value, *, revision_id, entry_node_id, session_id=None, session_context=None, require_existing_session=False, require_new_session=False, before_start=None):
+    async def execute_json(self, workflow_id, value, *, revision_id, entry_node_id, session_id=None, session_context=None, require_existing_session=False, require_new_session=False, before_start=None, recording_mode=None):
         """Decode JSON against the registered Entry contract before normal Root admission."""
         return await self._execute(workflow_id, value, revision_id=revision_id, session_id=session_id,
             session_context=session_context, entry_node_id=entry_node_id, json_input=True,
-            require_existing_session=require_existing_session, require_new_session=require_new_session, before_start=before_start)
+            require_existing_session=require_existing_session, require_new_session=require_new_session, before_start=before_start,
+            recording_mode=recording_mode)
 
-    async def _execute(self, workflow_id, value, *, revision_id=None, session_id=None, session_context=None, entry_node_id=None, json_input=False, require_existing_session=False, require_new_session=False, before_start=None):
+    async def _execute(self, workflow_id, value, *, revision_id=None, session_id=None, session_context=None, entry_node_id=None, json_input=False, require_existing_session=False, require_new_session=False, before_start=None, recording_mode=None):
         async def execute():
+            if recording_mode is not None and recording_mode not in ('standard', 'debug'):
+                raise ValueError('recording_mode must be standard or debug.')
             if require_new_session and require_existing_session:
                 raise ValueError("Choose either a new or an existing Session.")
             if self._runtime.residency.fault is not None:
@@ -807,6 +810,12 @@ class AutoAgentHost(WorkflowRegistration, UserEvents, OperationControls, Executi
                     else:
                         await self._runtime.prepare_session(sid)
                     previous = self._runtime.resident.get(sid)
+                    existing_mode = self._runtime.recording_modes.get(sid)
+                    mode = recording_mode or self.settings.persistence.recording_mode
+                    if previous is not None and existing_mode == 'standard' and mode == 'debug':
+                        snapshot = await self._runtime.app.acapture_checkpoint(previous)
+                        await self._runtime.save_checkpoint(snapshot, reason='debug_start', pinned=True)
+                    self._runtime.next_recording_modes[sid] = mode
                     old_children = tuple(child for child, owner in self._runtime.owners.items() if owner == sid)
                     submission = await self._runtime.app.asubmit_invoke(
                         revision, incoming, session_id=sid,
@@ -815,12 +824,14 @@ class AutoAgentHost(WorkflowRegistration, UserEvents, OperationControls, Executi
                     )
                     for child in old_children:
                         self._runtime.owners.pop(child, None)
+                        self._runtime.recording_modes.pop(child, None)
                     if previous is not None:
                         self._runtime.needs_recovery.discard(previous.invocation_id)
                     self._runtime.resident[sid] = submission.ref
                     self._runtime.residency.installed(sid)
                     return submission.ref
             finally:
+                self._runtime.next_recording_modes.pop(sid, None)
                 item.users -= 1
                 self._runtime.residency.loading.discard(sid)
         return await self._perform(execute, payload=(value, session_context))

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from ..runtime.events import RuntimeEvent
 from ..runtime.user_events import UserEvent
+
+if TYPE_CHECKING:
+    from ..runtime.operations import StateOperation
+    from ..runtime.state import RuntimeState
 
 
 class RuntimeEventSink(Protocol):
@@ -26,6 +30,19 @@ class RuntimeEventSink(Protocol):
         """Idempotently accept an Event under the configured persistence policy."""
 
 
+class RuntimeStateSink(Protocol):
+    """Accept a Runtime transition and its immutable candidate before publication.
+
+    Native operations identify changed values. An Event may also include the
+    replayable Delta when detailed recording is enabled.
+    Ordering, acknowledgement and idempotency follow RuntimeEventSink.
+    """
+
+    async def append_state(self, event: RuntimeEvent, state: RuntimeState, previous: RuntimeState,
+                           operations: tuple[StateOperation, ...]) -> None:
+        """Idempotently accept the candidate associated with this Event."""
+
+
 class UserEventSink(Protocol):
     """Persist or forward a User Event outside canonical Runtime State.
 
@@ -44,4 +61,4 @@ class UserEventSink(Protocol):
         """Accept one ordered User Event independently from Runtime Events."""
 
 
-__all__ = ["RuntimeEventSink", "UserEventSink"]
+__all__ = ["RuntimeEventSink", "RuntimeStateSink", "UserEventSink"]

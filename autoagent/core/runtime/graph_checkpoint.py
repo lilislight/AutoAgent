@@ -220,6 +220,11 @@ class RuntimeGraphCheckpoint:
         record['digest'] = _digest(record)
         return record
 
+    def verify_cached_digests(self) -> None:
+        """Check supplied digests before persisting an already validated graph."""
+        for member in self.sessions:
+            member._verify_cached_digest()
+
     @classmethod
     def from_record(cls, record: dict[str, object]) -> RuntimeGraphCheckpoint:
         if not isinstance(record, dict) or set(record) != {'schema_version', 'root_session_id', 'sessions', 'digest'}:

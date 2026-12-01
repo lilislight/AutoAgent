@@ -160,6 +160,7 @@ async def run_local(options, value):
                         revision = workflows.items[0]["revision_id"]
                     ref = await host.execute_json(options.workflow_id, value, revision_id=revision,
                         entry_node_id=options.entry_node, session_id=options.session_id,
+                        recording_mode=options.recording_mode,
                         require_new_session=options.session_mode == "new", require_existing_session=options.session_mode == "existing")
                     iid = ref.invocation_id
                     options._execution = dict(invocation_id=iid, session_id=ref.session_id, revision_id=ref.workflow_revision_id)

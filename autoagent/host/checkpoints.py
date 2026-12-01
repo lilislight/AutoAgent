@@ -38,7 +38,7 @@ class CheckpointControls:
                 try:
                     graph = await asyncio.to_thread(self._runtime._restore_graph, bundle)
                     identity = await self._persistence.save_checkpoint(graph, reason='manual', pinned=pinned)
-                except (ValueError, KeyError) as error:
+                except (ConflictError, ValueError, KeyError) as error:
                     raise HostRunConflict('checkpoint_position_unavailable',
                         'This Event prefix cannot form a complete recoverable graph: ' + str(error)) from error
                 # Historical creation cannot evict the current recovery snapshot.
@@ -66,7 +66,10 @@ class CheckpointControls:
                         await self._persistence.flush()
                         bundle = await self._persistence.read_recovery_bundle(root['invocation_id'])
                         graph = await asyncio.to_thread(self._runtime._restore_graph, bundle)
-                    identity = await self._runtime.save_checkpoint(graph, reason="manual", pinned=pinned)
+                    try:
+                        identity = await self._runtime.save_checkpoint(graph, reason="manual", pinned=pinned)
+                    except ConflictError as error:
+                        raise HostRunConflict('checkpoint_graph_changed', str(error)) from error
                     # The Writer's version guard serializes concurrent capture,
                     # Pin and retention. Metadata contains no snapshot payload.
                     return await self._persistence.checkpoint_info(identity)

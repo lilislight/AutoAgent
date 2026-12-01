@@ -12,7 +12,7 @@ from .projections import ProjectionBatch, event_metadata
 from .schema import DETAIL_TABLES, meta
 from .operational import OperationalBatch
 from .read_models import ProjectionCache, ProjectionConnection
-from .storage import SOURCES
+from .storage import RuntimeObservation, SOURCES
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,7 +26,8 @@ class AcceptedRecord:
 
 
 def pending_metadata(entries):
-    return [event_metadata(entry.value) for entry in entries]
+    return [entry.value.light if isinstance(entry.value, RuntimeObservation) else event_metadata(entry.value)
+            for entry in entries]
 
 
 def limit_value(limit):
@@ -95,6 +96,16 @@ class Queries:
         for entry in pending:
             if entry.kind!='runtime_event':continue
             event=entry.value
+            if isinstance(event, RuntimeObservation):
+                if event.event_name == 'child_invocation.planned':
+                    parents.update((unit['child_invocation_id'], event.invocation_id)
+                                   for unit in event.light['payload']['units'])
+                for kind, _, value, *_ in event.light['trace']:
+                    plans = (value,) if kind == 'child_plan' else (
+                        value.get('child_plans', {}).values() if kind == 'invocation_snapshot' else ())
+                    for plan in plans:
+                        parents.update((unit['invocation_id'], event.invocation_id) for unit in plan['units'])
+                continue
             if event.event_name=='child_invocation.planned':
                 parents.update((unit.child_invocation_id,event.invocation_id) for unit in event.payload.units)
             for operation in event.delta.operations if event.delta else ():
@@ -742,6 +753,7 @@ class Queries:
     async def recovery_bundle(self, root_invocation_id, *, full_history=False):
         """Read one durable Root graph and its histories from one MVCC snapshot."""
         from .checkpoints import progress_order
+        from .recovery_state import read_committed_state, read_recovery_evidence
         async with self.view(control=True) as (conn, _, _, frontier):
             invocations = meta.tables["invocations"]
             root = await self.storage.row(
@@ -766,16 +778,50 @@ class Queries:
                     )
                 ).mappings()
             ]
+            materialized = root['recording_mode'] == 'standard'
+            states, retained = {}, []
+            if materialized:
+                sessions = meta.tables['sessions']
+                for row in rows:
+                    sid, iid = row['session_id'], row['invocation_id']
+                    position = session if sid == root['session_id'] else (await conn.execute(
+                        select(sessions.c.durable_sequence, sessions.c.latest_invocation_id)
+                        .where(sessions.c.session_id == sid))).mappings().first()
+                    if (row['parent_invocation_id'] is not None and row['status'] in (None, 'planned') and
+                            position is not None and position['durable_sequence'] == 0 and
+                            position['latest_invocation_id'] is None):
+                        continue
+                    if position is None:
+                        raise ValueError(f'The committed Session {sid} is missing.')
+                    member = await read_committed_state(self.storage, conn, sid, position['durable_sequence'])
+                    actual = member.invocation.id if member is not None and member.invocation is not None else None
+                    if (member is None or member.sequence != position['durable_sequence'] or
+                            actual != position['latest_invocation_id'] or actual not in (None, iid)):
+                        raise ValueError(f'The committed recovery State for Session {sid} is missing or out of date.')
+                    states[sid] = member
+                    if full_history and actual is not None:
+                        retained.extend(await read_recovery_evidence(self.storage, conn, sid, iid))
             checkpoints = meta.tables["checkpoints"]
+            members = meta.tables['checkpoint_sessions']
+            events = meta.tables['runtime_events']
+            standard_end = None
+            if full_history and not materialized:
+                standard_end = await conn.scalar(select(func.max(events.c.sequence)).where(
+                    events.c.session_id == root['session_id'], events.c.state_digest.is_not(None)))
+            filters = [checkpoints.c.root_session_id == root['session_id']]
+            if standard_end is not None:
+                filters.extend((checkpoints.c.created_reason == 'debug_start', checkpoints.c.checkpoint_id.in_(
+                    select(members.c.checkpoint_id).where(members.c.session_id == root['session_id'],
+                        members.c.sequence == standard_end))))
             checkpoint_id = await conn.scalar(
                 select(checkpoints.c.checkpoint_id)
-                .where(checkpoints.c.root_session_id == root["session_id"])
+                .where(*filters)
                 .order_by(*progress_order())
                 .limit(1)
-            )
+            ) if not materialized and (not full_history or standard_end is not None) else None
             checkpoint = (
                 await self.storage.source(conn, "checkpoint", checkpoint_id)
-                if checkpoint_id and not full_history
+                if checkpoint_id and (not full_history or standard_end is not None) and not materialized
                 else None
             )
             anchors = (
@@ -786,9 +832,9 @@ class Queries:
                 if checkpoint
                 else {}
             )
-            events = meta.tables["runtime_events"]
             histories = {}
-            for sid in sorted({row["session_id"] for row in rows} | set(anchors)):
+            history_sessions = set() if materialized else {row["session_id"] for row in rows} | set(anchors)
+            for sid in sorted(history_sessions):
                 current = await self.storage.row(conn, "sessions", session_id=sid)
                 if current is None:
                     raise ValueError("Recovery graph is missing a Session.")
@@ -840,11 +886,14 @@ class Queries:
                 bindings[(item['invocation_id'],item['call_id'])]=dict(item)
             return {
                 "root_session_id": root["session_id"],
+                "recording_mode": root['recording_mode'],
                 "checkpoint": checkpoint,
                 "events": histories,
                 "user_frontiers": user_frontiers,
                 "operator_bindings": list(bindings.values()),
                 "frontier": frontier,
+                "materialized_states": states,
+                "recovery_evidence": retained,
             }
 
     async def statistics(self, entity, revision):

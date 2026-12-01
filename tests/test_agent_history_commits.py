@@ -4,12 +4,15 @@ import asyncio
 import threading
 import unittest
 
+from sqlalchemy import select
+
 from autoagent.agent import (
     AgentAccess, AgentApprovalRequest, AgentApprovalResponse, AgentInput, AgentSignalMessage,
     Conversation, LLMMessage, LLMToolCall, LLMToolResult, Tool,
 )
 from autoagent.agent.context import restore
 from autoagent.agent.workflow.compaction import validate_tool_history
+from autoagent.host.persistence.schema import meta
 from tests.postgres import POSTGRES_TEST_URL, PostgreSQLDatabase
 from tests.test_agent_workflow import AgentWorkflowContracts, ScriptedProvider, answer, calls, settings
 
@@ -20,6 +23,36 @@ class HistoryCommitContracts:
 
     def history(self, host, session_id):
         return restore(Conversation, host._runtime.repository.state(session_id).session.context['agent_conversation'])
+
+    async def test_standard_history_archives_turn_changes_and_reads_original_cut(self):
+        """A completed turn stays readable after restart and later turns add only new item records."""
+        provider = ScriptedProvider(answer("first " + "a" * 10000), answer("second " + "b" * 10000))
+        url = await self.database_url()
+        turns = []
+        for index in range(2):
+            async with self.host(provider, url=url) as host:
+                ref = await host.execute("agent", AgentInput(message=f"turn {index}"), session_id="journal",
+                    recording_mode="standard")
+                result = await host.join(ref)
+                self.assertEqual(result.status, "completed", result.error)
+                await host._persistence.flush()
+                events = await host.list_execution_events(ref.invocation_id, names=["invocation.completed"])
+                turns.append((ref, events.items[0]["sequence"]))
+        async with self.host(provider, url=url) as host:
+            for index, (ref, sequence) in enumerate(turns):
+                got = await host.load_execution_context(ref.invocation_id, sequence=sequence, scope="session",
+                    pointer="/agent_conversation/items")
+                self.assertEqual(len(got["value"]), 2 * (index + 1))
+            records = meta.tables["runtime_state_records"]
+            writer = host._persistence._writer
+
+            async def journal():
+                async with writer.storage.engine.connect() as conn:
+                    return (await conn.execute(select(records.c.path).where(
+                        records.c.session_id == "journal", records.c.path.startswith('["business","conversation_changes",'),
+                        records.c.path.contains(',"items",')))).scalars().all()
+
+            self.assertEqual(len(await writer.run(journal)), 3)
 
     async def test_cancelled_partial_map_keeps_node_commit_boundary(self):
         """One successful Map unit is not saved as a Node result while another unit remains unfinished."""

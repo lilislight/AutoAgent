@@ -6,20 +6,24 @@ import hashlib
 import json
 import re
 import sys
+import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
 
 from autoagent.core.runtime._memory import retained_entries
 
 DOMAIN = b"autoagent-artifact-json-v1\0"
+COMPRESSED_STATE = b"\0"
 BUSINESS_FIELDS = frozenset(
     {
         "input",
+        "raw_input",
         "output",
         "context",
         "mapped_input",
         "aggregate_output",
         "request",
+        "wait_requests",
         "response",
         "metrics",
         "origin",
@@ -34,6 +38,8 @@ BUSINESS_FIELDS = frozenset(
     }
 )
 SURROGATES = re.compile(r"[\ud800-\udfff]")
+ARRAY_CHUNK_ITEMS = 8
+ARRAY_BRANCH_SIZE = 8
 
 
 def _json_text(value):
@@ -54,6 +60,31 @@ def canonical_text(value) -> str:
 
 def canonical(value) -> bytes:
     return _json_text(value).encode("utf-8", errors="backslashreplace")
+
+
+def state_artifact_body(data: bytes) -> bytes:
+    """Pack one replaceable State value in a single SQL row."""
+    packed = zlib.compress(data, level=1)
+    return COMPRESSED_STATE + packed if len(packed) + 1 < len(data) else data
+
+
+def artifact_body(stored, digest):
+    """Decode an Artifact body and verify standalone compressed values."""
+    data = stored['body']
+    if not data.startswith(COMPRESSED_STATE):
+        return json.loads(data), False
+    from .models import FormatError
+
+    expected = stored['logical_bytes']
+    decoder = zlib.decompressobj()
+    try:
+        logical = decoder.decompress(data[1:], expected + 1)
+    except zlib.error as error:
+        raise FormatError('Invalid compressed State Artifact.') from error
+    if (not decoder.eof or decoder.unused_data or len(logical) != expected
+            or hashlib.sha256(DOMAIN + logical).hexdigest() != digest):
+        raise FormatError('Invalid compressed State Artifact.')
+    return json.loads(logical), True
 
 
 def pointer(path) -> str:
@@ -229,12 +260,88 @@ class EncodingMemo:
         return digest
 
 
+def _array_manifest(item, body, refs, artifacts, memo):
+    """Share complete subtrees when a long array grows at its end."""
+    chunk_refs = {}
+    for (index, *subpath), child in refs:
+        chunk, local = divmod(index, ARRAY_CHUNK_ITEMS)
+        chunk_refs.setdefault(chunk, []).append((pointer((local, *subpath)), child))
+
+    blocks = []
+    for start in range(0, len(item), ARRAY_CHUNK_ITEMS):
+        end = start + ARRAY_CHUNK_ITEMS
+        logical = canonical(item[start:end])
+        digest = memo.digest(None, logical)
+        deps = chunk_refs.get(start // ARRAY_CHUNK_ITEMS, [])
+        artifacts.setdefault(digest, dict(hash=digest, logical_bytes=len(logical), value_type='array',
+            body=canonical(body[start:end]) if deps else logical, deps=deps))
+        blocks.append((min(end, len(item)) - start, digest))
+
+    while len(blocks) > ARRAY_BRANCH_SIZE:
+        level = []
+        offset = 0
+        for start in range(0, len(blocks), ARRAY_BRANCH_SIZE):
+            children = blocks[start:start + ARRAY_BRANCH_SIZE]
+            items = sum(size for size, _ in children)
+            end = offset + items
+            if len(children) == 1:
+                level.append(children[0])
+            else:
+                logical = canonical(item[offset:end])
+                digest = memo.digest(None, logical)
+                artifacts.setdefault(digest, dict(hash=digest, value_type='array', logical_bytes=len(logical),
+                    body=canonical({'chunks': [size for size, _ in children]}),
+                    deps=[(pointer((index,)), child) for index, (_, child) in enumerate(children)]))
+                level.append((items, digest))
+            offset = end
+        blocks = level
+
+    return {'chunks': [size for size, _ in blocks]}, [((index,), digest) for index, (_, digest) in enumerate(blocks)]
+
+
+SHARED_EVENT_FIELDS = {
+    'node_occurrence.started': ('input', 'raw_input'),
+    'input.mapped': ('mapped_input', 'mapped_input'),
+    'operator_call.started': ('input', 'input'),
+    'operator_call.completed': ('output', 'output'),
+    'output.bound': ('patch', 'pending_context_patch'),
+    'node_occurrence.completed': ('output', 'output'),
+}
+
+
+def _shared_event_values(record):
+    """Locate identical business values in a Debug Event and its committed Delta."""
+    fields = SHARED_EVENT_FIELDS.get(record.get('event_name'))
+    if fields is None or not record.get('delta'):
+        return ()
+    field, key = fields
+    value = record['payload'].get(field)
+    if not isinstance(value, (dict, list, str)):
+        return ()
+    for index, operation in enumerate(record['delta']['operations']):
+        path, other = operation['path'], operation.get('value')
+        if path[:3] not in (['invocation','scheduler','occurrences'], ['invocation','scheduler','operator_calls']):
+            continue
+        suffix = () if path[-1] == key else (key,)
+        if suffix and (len(path) == 4 or path[-1] == 'execution') and isinstance(other, dict):
+            other = other.get(key)
+        elif suffix:
+            continue
+        if other is value or other == value:
+            return (('payload', field), ('delta', 'operations', index, 'value', *suffix))
+    return ()
+
+
 def encode(record: dict, kind: str, threshold: int, memo: EncodingMemo) -> Encoded:
     artifacts = {}
+    shared = _shared_event_values(record) if kind == 'runtime_event' else ()
 
     def visit(item, path=(), business=False, measure=False):
+        # Two SQL references and one Artifact are economical for repeated
+        # Event values well below the ordinary per-value threshold.
+        cutoff = min(threshold, 768) if path in shared else threshold
         if business and isinstance(item, (dict, list)):
-            cached = memo.packed_value(item, threshold)
+            cached = memo.packed_value(item, cutoff)
             if cached is not None:
                 body, refs, size, shared_artifacts, retained = cached
                 artifacts.update(shared_artifacts)
@@ -251,7 +358,8 @@ def encode(record: dict, kind: str, threshold: int, memo: EncodingMemo) -> Encod
                 # Only actual State Operation wrappers receive this special case.
                 if key == "value" and "operations" in path and not business:
                     op_path = item.get("path", [])
-                    eligible = bool(op_path and op_path[-1] in BUSINESS_FIELDS)
+                    eligible = bool(op_path and (op_path[-1] in BUSINESS_FIELDS or
+                                                   op_path[:2] in (['session', 'context'], ['invocation', 'context'])))
                 value, child_refs, child_size, child_retained = visit(child, (*path, key), eligible, measure)
                 body[key] = value
                 refs.extend(((key, *p), h) for p, h in child_refs)
@@ -274,7 +382,11 @@ def encode(record: dict, kind: str, threshold: int, memo: EncodingMemo) -> Encod
                     else len(memo.string(item) if isinstance(item, str) else canonical(item)))
         if measure:
             retained += sys.getsizeof(body)
-        if business and size >= threshold:
+        chunked = (isinstance(item, list) and len(item) >= 2 * ARRAY_CHUNK_ITEMS and
+                   (size >= threshold or len(refs) >= ARRAY_CHUNK_ITEMS))
+        if business and (size >= cutoff or chunked):
+            if chunked:
+                body, refs = _array_manifest(item, body, refs, artifacts, memo)
             data = memo.string(item) if isinstance(item, str) else canonical(body)
             logical = canonical(item) if refs else data
             digest = memo.digest(item, logical)
@@ -307,7 +419,7 @@ def encode(record: dict, kind: str, threshold: int, memo: EncodingMemo) -> Encod
                 1024 + sys.getsizeof(artifact['body']) + sys.getsizeof(artifact['deps'])
                 + sum(256 + sys.getsizeof(path) for path, _ in artifact['deps'])
                 for artifact in required.values())
-            memo.remember_packed(item, threshold, (body, refs, size, required, retained), charge)
+            memo.remember_packed(item, cutoff, (body, refs, size, required, retained), charge)
         return body, refs, size, retained
 
     body, refs, size, _ = visit(record)

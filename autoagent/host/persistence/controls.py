@@ -1,5 +1,6 @@
 """Accepted control metadata, without loading Event values or Core Sessions."""
 from sqlalchemy import JSON, and_, cast, func, or_, select, type_coerce, true
+from .recovery_state import state_metadata
 from .schema import meta
 
 
@@ -7,11 +8,15 @@ class ControlQueries:
     def __init__(self, queries):
         self.queries = queries
 
-    async def _closed_wait(self, conn, overlay, iid, wid):
+    async def _closed_wait(self, conn, overlay, target, wid):
         """Reconcile a lost response receipt from facts, never a UI read model."""
+        iid = target['invocation_id']
         ended = overlay.ended_waits.get((iid, wid))
         if ended is not None:
             return ended
+        if target.get('recording_mode') == 'standard':
+            data = await state_metadata(conn, target['session_id'], ('control', iid, 'wait', wid))
+            return dict(data, invocation_id=iid, wait_id=wid) if data else None
         events = meta.tables['runtime_events']
         if conn.dialect.name == 'sqlite':
             operations = func.json_each(events.c.delta_text, '$.operations').table_valued('value')
@@ -70,14 +75,19 @@ class ControlQueries:
                     if wait:
                         node = dict(node_id=wait['node_id'])
                     else:
-                        wait = await self._closed_wait(conn, overlay, target['invocation_id'], wait_id)
+                        wait = await self._closed_wait(conn, overlay, target, wait_id)
             source_sequence = 0
             if source_id:
                 source_invocation = selected['invocation_id']
-                events=meta.tables['runtime_events']
-                body=type_coerce(events.c.payload_text,JSON) if conn.dialect.name=='sqlite' else cast(events.c.payload_text,JSON)
-                source_sequence=await conn.scalar(select(func.max(body['external']['sequence'].as_integer())).where(
-                    events.c.invocation_id==source_invocation,events.c.event_name=='signal.accepted',body['external']['source_id'].as_string()==source_id)) or 0
+                if selected.get('recording_mode') == 'standard':
+                    metadata = await state_metadata(conn, selected['session_id'],
+                        ('invocation', 'signals', 'sources', source_id))
+                    source_sequence = metadata['sequence'] if metadata else 0
+                else:
+                    events=meta.tables['runtime_events']
+                    body=type_coerce(events.c.payload_text,JSON) if conn.dialect.name=='sqlite' else cast(events.c.payload_text,JSON)
+                    source_sequence=await conn.scalar(select(func.max(body['external']['sequence'].as_integer())).where(
+                        events.c.invocation_id==source_invocation,events.c.event_name=='signal.accepted',body['external']['source_id'].as_string()==source_id)) or 0
                 for entry in pending:
                     if entry.kind=='runtime_event' and entry.value.invocation_id==source_invocation and entry.value.event_name=='signal.accepted':
                         external=entry.value.payload.external

@@ -59,8 +59,7 @@ class Diagnostics:
             # start Event, rather than the last row update or wall clock,
             # identifies attempt order. Imported records fall back to timing.
             starts = meta.tables['runtime_events'].alias('diagnostic_call_starts')
-            start_scope = calls.outerjoin(starts, and_(calls.c.input_ref['kind'].as_string() == 'runtime_event',
-                calls.c.input_ref['id'].as_string() == starts.c.event_id,
+            start_scope = calls.outerjoin(starts, and_(calls.c.start_event_id == starts.c.event_id,
                 starts.c.event_name == 'operator_call.started'))
             ranked = select(calls.c.invocation_id, calls.c.call_id,
                 func.row_number().over(partition_by=(calls.c.invocation_id, calls.c.occurrence_id, calls.c.unit_index),

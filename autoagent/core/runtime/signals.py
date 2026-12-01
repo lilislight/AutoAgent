@@ -5,7 +5,7 @@ import json
 from typing import ClassVar
 
 from .values import freeze, thaw
-from .operations import StateDelta, StateOperation
+from .operations import StateOperation
 from ..errors import RuntimeTransitionError
 
 
@@ -98,7 +98,7 @@ def validate_origin(origin):
     digest(origin['digest'])
 
 
-def signal_delta(planner, state, payload, occurred_at_us, session_id, invocation_id, execution_index):
+def signal_operations(planner, state, payload, occurred_at_us, session_id, invocation_id, execution_index):
     """One target lane owns all acceptance, consumption and receipt retirement."""
     from .events import OperatorCallCompleted
     inv = state.invocation
@@ -139,10 +139,10 @@ def signal_delta(planner, state, payload, occurred_at_us, session_id, invocation
         completion = (OperatorCallCompleted(call.id, freeze({'messages': messages}))
             if call.id in inv.scheduler.operator_calls else
             CommandReturned(call.occurrence_id, call.id, freeze({'messages': messages})))
-        delta = planner.plan(state, completion,
+        changes = planner.plan_operations(state, completion,
             occurred_at_us=occurred_at_us, session_id=session_id, invocation_id=invocation_id,
             _execution_index=execution_index)
-        ops.extend(delta.operations)
+        ops.extend(changes)
         size = signals['bytes']
         for mid in selected:
             size -= signals['messages'][mid]['size_bytes']
@@ -159,7 +159,7 @@ def signal_delta(planner, state, payload, occurred_at_us, session_id, invocation
         put(('receipts', payload.call_id), None, 'remove')
         put(('frontiers', origin['session_id']), freeze({'invocation_id': origin['invocation_id'],
             'sequence': max(payload.caller_sequence, previous['sequence'] if previous else 0)}), 'replace' if previous else 'add')
-    return StateDelta(tuple(ops))
+    return tuple(ops)
 
 
 def validate_signal_state(inv):

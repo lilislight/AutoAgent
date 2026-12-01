@@ -621,12 +621,24 @@ class PersistenceContracts:
             value,
         )
 
-    async def test_subthreshold_business_values_remain_inline(self):
-        """Do not externalize structural Event wrappers containing small values."""
+    async def test_subthreshold_sharing_externalizes_values_without_wrapping_events(self):
+        """Very small values stay inline and larger duplicates share only business values."""
         sink = await self.sink()
         app, workflow, _ = await self.registered(sink)
-        await app.ainvoke(workflow, {"blob": "x" * 4096})
+        await app.ainvoke(workflow, {"blob": "x" * 256})
         self.assertEqual(await self.rows(sink, "artifacts"), [])
+        await app.ainvoke(workflow, {"blob": "x" * 4096})
+        refs = await self.rows(sink, "artifact_refs")
+        self.assertTrue(refs)
+        for ref in refs:
+            self.assertEqual(ref["owner_kind"], "runtime_event")
+            self.assertNotIn(ref["path"], ("/payload", "/delta", "/delta/operations"))
+        by_event = {}
+        for ref in refs:
+            by_event.setdefault((ref["owner_id"], ref["artifact_hash"]), []).append(ref["path"])
+        self.assertTrue(any(any(path.startswith("/payload/") for path in paths)
+                            and any(path.startswith("/delta/operations/") for path in paths)
+                            for paths in by_event.values()))
 
     async def test_idempotency_and_conflicting_event_identity(self):
         """Accept retries once and reject changed content or a sequence gap."""
@@ -1509,12 +1521,18 @@ class PostgreSQLPersistenceTests(
 
 class ArtifactCodecTests(unittest.TestCase):
     def roundtrip(self, value, *, threshold=1024):
+        from autoagent.host.persistence.reading import array_chunks
+
         result = encode({"payload": value}, "user_event", threshold, EncodingMemo(4096))
 
         def load(digest):
             artifact = result.artifacts[digest]
             body = json.loads(artifact["body"])
-            for path, child in artifact["deps"]:
+            dependencies = dict(artifact['deps'])
+            chunks = array_chunks(body, artifact['value_type'], dependencies)
+            if chunks is not None:
+                return [item for index in range(len(chunks)) for item in load(dependencies[f'/{index}'])]
+            for path, child in dependencies.items():
                 body = assign(body, path, load(child))
             return body
 

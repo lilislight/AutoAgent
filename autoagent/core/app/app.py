@@ -1568,6 +1568,13 @@ class AutoAgentApp(SignalRuntime, WaitRuntime, UserEventRuntime, PauseRuntime, T
             )
             await self._settle_child(session_id, invocation.id)
             return
+        if not clean and invocation.status == 'running':
+            scheduler = invocation.scheduler
+            latest = {(call.occurrence_id, call.unit_index): call for call in scheduler.operator_calls.values()
+                      if not call.operator_id.startswith('system_command:')
+                      and scheduler.occurrences[call.occurrence_id].status == 'running'}
+            if any(call.status in ('running', 'lost') for call in latest.values()):
+                await self._emit(session_id, invocation.id, RecoveryApplied())
         child_sessions = tuple(
             unit.session_id
             for plan in invocation.child_plans.values()

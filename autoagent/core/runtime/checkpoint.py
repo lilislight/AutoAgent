@@ -109,6 +109,10 @@ class SessionCheckpoint:
         record["digest"] = digest
         return record
 
+    def _verify_cached_digest(self) -> None:
+        if self._digest is not None and self._digest != _checkpoint_digest(self._record_without_digest()):
+            raise ValueError("Session Checkpoint digest does not match its content.")
+
     @classmethod
     def from_record(cls, record: dict[str, object]) -> "SessionCheckpoint":
         """Decode only the exact current Session Checkpoint schema."""

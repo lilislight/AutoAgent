@@ -1,7 +1,7 @@
 """Validation and atomic completion of durable Command waits."""
 from collections.abc import Mapping
 from dataclasses import replace
-from .operations import StateDelta, StateOperation
+from .operations import StateOperation
 from .values import freeze, thaw
 from ..commands.models import RuntimeHandle
 from ..errors import RuntimeTransitionError
@@ -37,7 +37,7 @@ def validate_condition(kind, condition):
         raise ValueError('Unsupported internal wait kind.')
 
 
-def awakening_delta(planner, state, payload, now, sid, iid, index):
+def awakening_operations(planner, state, payload, now, sid, iid, index):
     from .events import OperatorCallCompleted
     inv = state.invocation
     wait = inv.scheduler.waits.get(payload.wait_id)
@@ -72,9 +72,9 @@ def awakening_delta(planner, state, payload, now, sid, iid, index):
     elif kind == 'child':
         if not isinstance(output, Mapping) or output.get('handle') != condition['handle'] or output.get('status') not in {'waiting', 'settling', 'completed', 'failed', 'cancelled'}:
             raise ValueError('Child result does not match its Handle.')
-    delta = planner.plan(state, OperatorCallCompleted(call.id, payload.output), occurred_at_us=now,
+    changes = planner.plan_operations(state, OperatorCallCompleted(call.id, payload.output), occurred_at_us=now,
         session_id=sid, invocation_id=iid, _execution_index=index)
-    ops = list(delta.operations)
+    ops = list(changes)
     def put(path, value, op='replace'):
         ops.append(StateOperation._from_owned(op, ('invocation', *path), value))
     put(('scheduler', 'waits', wait.id), replace(wait, status='resumed', resumed_at_us=now))
@@ -87,7 +87,7 @@ def awakening_delta(planner, state, payload, now, sid, iid, index):
         put(('signals', 'messages', mid), None, 'remove')
     if payload.message_ids:
         put(('signals', 'bytes'), size)
-    return StateDelta(tuple(ops))
+    return tuple(ops)
 
 
 def validate_wait_call(wait, calls):

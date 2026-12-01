@@ -182,6 +182,7 @@ class HostSettings:
             max_operator_concurrency=integer("AUTOAGENT_MAX_OPERATOR_CONCURRENCY", 32),
             persistence=PersistenceConfig(
                 mode=env.get("AUTOAGENT_PERSISTENCE_MODE", "durable"),
+                recording_mode=env.get('AUTOAGENT_RECORDING_MODE', 'standard'),
                 projection_mode=env.get('AUTOAGENT_PROJECTION_MODE', 'transactional'),
                 projection_worker_enabled=boolean('AUTOAGENT_PROJECTION_WORKER_ENABLED', True),
                 projection_cache_enabled=boolean('AUTOAGENT_PROJECTION_CACHE_ENABLED', True),

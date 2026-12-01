@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from autoagent.core.runtime.events import RuntimeEvent, SessionOpened, InvocationStarted
 from autoagent.core.runtime.operations import StateDelta, StateOperation
+from autoagent.core.runtime.repository import RuntimeRepository
+from autoagent.core.runtime.scheduling import OccurrencePlan, SchedulerDelta
 from autoagent.core.runtime.user_events import UserEvent
 from autoagent.core.runtime.values import freeze, record_values, thaw
 from autoagent.host.persistence.codec import EncodingMemo, encode, assign, canonical
@@ -91,6 +93,30 @@ class LocalAdmissionContracts:
         await asyncio.wait_for(append, 2)
         await sink.flush()
 
+    async def test_large_standard_state_uses_the_known_frontier(self):
+        """Large Standard records share the cached admission proof before SQL."""
+        sink = await self.sink(mode='buffered', batch_delay_ms=60000)
+        app, workflow, _ = await self.registered(sink)
+        writer = sink._writer
+        repository = RuntimeRepository(state_sink=sink, record_delta=lambda *_: False)
+        await repository.commit(session_id='large', invocation_id=None, payload=SessionOpened({}))
+        revision = app.workflow_definition_snapshot(workflow.id).workflow_revision_id
+
+        async def warm():
+            async with writer.storage.engine.connect() as conn:
+                await writer.storage.definition_header(conn, 'workflow_revision', revision)
+
+        await writer.run(warm)
+        value = {'rows': [{'value': index} for index in range(600)]}
+        with patch.object(writer.storage, 'source_header', wraps=writer.storage.source_header) as lookup:
+            await repository.commit(session_id='large', invocation_id='inv',
+                payload=InvocationStarted(workflow.id, revision, 'a', value),
+                scheduler_delta=SchedulerDelta(ready=(OccurrencePlan('a@root', 'a', ()),)))
+            lookup.assert_not_awaited()
+        await sink.flush()
+        self.assertEqual((await sink.read_runtime_state('large')).to_record(),
+                         repository.state('large').to_record())
+
     async def test_local_producers_share_capacity_and_preserve_all_streams(self):
         """Multiple caller loops use one bounded queue and one durable frontier."""
         sink = await self.sink(mode='buffered', batch_count=8, queue_count=16, batch_delay_ms=0)
@@ -139,6 +165,8 @@ class PostgreSQLLocalAdmissionTests(LocalAdmissionContracts, unittest.IsolatedAs
 class EncodingReuseTests(unittest.TestCase):
     def test_owned_values_reuse_conversions_and_restore_all_artifact_dependencies(self):
         """Repeated immutable payload/delta roots carry complete dependencies in every Event."""
+        from autoagent.host.persistence.reading import array_chunks
+
         value = freeze({'rows': [{'text': '中文' * 2048, 'number': i} for i in range(80)]})
         events = [RuntimeEvent('s', i, SessionOpened(value), delta=StateDelta((StateOperation('replace', ('session', 'context'), value),))) for i in (1, 2)]
         entries = [SimpleNamespace(kind='runtime_event', identity=e.id, value=e, binding=None, anchor=False) for e in events]
@@ -150,7 +178,11 @@ class EncodingReuseTests(unittest.TestCase):
             def load(digest):
                 artifact = entry.encoded.artifacts[digest]
                 result = json.loads(artifact['body'])
-                for path, child in artifact['deps']:
+                dependencies = dict(artifact['deps'])
+                chunks = array_chunks(result, artifact['value_type'], dependencies)
+                if chunks is not None:
+                    return [value for index in range(len(chunks)) for value in load(dependencies[f'/{index}'])]
+                for path, child in dependencies.items():
                     result = assign(result, path, load(child))
                 return result
             for path, digest in entry.encoded.refs:

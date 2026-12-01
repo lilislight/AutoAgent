@@ -68,11 +68,11 @@ class ExecutionIndex:
             if not group:
                 del groups[item.occurrence_id]
 
-    def advance(self, before, after, delta, *, child_unit=None):
+    def advance(self, before, after, operations, *, child_unit=None):
         """Update touched entities only; bulk replacement rebuilds from State."""
         touched = {}
         child_plans = None
-        for operation in delta.operations:
+        for operation in operations:
             path = operation.path
             if path in (('invocation',), ('invocation', 'scheduler'), ('invocation', 'child_plans')):
                 return ExecutionIndex(after)

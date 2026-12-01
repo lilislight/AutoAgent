@@ -5,10 +5,22 @@ import json
 
 from sqlalchemy import select
 
-from .codec import DOMAIN, assign, canonical, pointer
+from .codec import DOMAIN, artifact_body, assign, canonical, pointer
 from .models import FormatError
 from .schema import meta
 from .storage import SOURCES
+
+
+def array_chunks(value, value_type, refs):
+    """Decode the shape of a chunked Array Artifact without loading its blocks."""
+    if value_type != 'array' or isinstance(value, list):
+        return None
+    lengths = value.get('chunks') if isinstance(value, dict) and set(value) == {'chunks'} else None
+    if (not isinstance(lengths, list) or not lengths or
+            any(type(n) is not int or n < 1 for n in lengths) or
+            set(refs) != {f'/{index}' for index in range(len(lengths))}):
+        raise FormatError('Malformed Array Artifact chunks.')
+    return lengths
 
 
 class SourceReader:
@@ -70,13 +82,20 @@ class SourceReader:
                 row = await self.storage.row(self.conn, "artifacts", hash=digest)
                 if row is None:
                     raise FormatError("Missing Artifact.")
-                deps = meta.tables["artifact_dependencies"]
-                children = {r.path: r.child_hash for r in (await self.conn.execute(
-                    select(deps.c.path, deps.c.child_hash).where(deps.c.parent_hash == digest)))}
-                self.cache[digest] = (json.loads(row["body"]), children, row["logical_bytes"])
-            value, refs, logical_bytes = self.cache[digest]
-            value = await self._read(value, refs, path, deep, loading | {digest})
-            if not path and deep is True:
+                body, standalone = artifact_body(row, digest)
+                if standalone:
+                    self.cache[digest] = (body, {}, None, None)
+                else:
+                    deps = meta.tables["artifact_dependencies"]
+                    children = {r.path: r.child_hash for r in (await self.conn.execute(
+                        select(deps.c.path, deps.c.child_hash).where(deps.c.parent_hash == digest)))}
+                    self.cache[digest] = (body, children, row['logical_bytes'], array_chunks(body, row['value_type'], children))
+            value, refs, logical_bytes, chunks = self.cache[digest]
+            if chunks is not None:
+                value = await self._read_chunks(chunks, refs, path, deep, loading | {digest})
+            else:
+                value = await self._read(value, refs, path, deep, loading | {digest})
+            if logical_bytes is not None and not path and deep is True:
                 data = canonical(value)
                 if len(data) != logical_bytes or hashlib.sha256(DOMAIN + data).hexdigest() != digest:
                     raise FormatError("Artifact content digest mismatch.")
@@ -97,6 +116,26 @@ class SourceReader:
             child = await self._read(None, {"": digest}, (), True, loading)
             value = assign(value, key, child)
         return value
+
+    async def _read_chunks(self, chunks, refs, path, deep, loading):
+        if path:
+            index = path[0]
+            if type(index) is not int or index < 0:
+                raise KeyError(index)
+            for block, size in enumerate(chunks):
+                if index < size:
+                    return await self._read(None, {'': refs[f'/{block}']}, (index, *path[1:]), deep, loading)
+                index -= size
+            raise IndexError(path[0])
+        if not deep:
+            return [None] * sum(chunks)
+        result = []
+        for block, size in enumerate(chunks):
+            value = await self._read(None, {'': refs[f'/{block}']}, (), True, loading)
+            if not isinstance(value, list) or len(value) != size:
+                raise FormatError('Array Artifact block length mismatch.')
+            result.extend(value)
+        return result
 
 
 def pointer_tokens(pointer):

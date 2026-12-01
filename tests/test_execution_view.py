@@ -59,7 +59,7 @@ class ExecutionViewTests(unittest.IsolatedAsyncioTestCase):
             self.database = PostgreSQLDatabase()
             url = await self.database.create()
         self.settings = HostSettings(database_url=url, memory_budget_bytes=2*1024*1024*1024,
-            persistence=PersistenceConfig(mode='buffered', batch_delay_ms=10000))
+            persistence=PersistenceConfig(mode='buffered', batch_delay_ms=10000, recording_mode='debug'))
 
     async def asyncTearDown(self):
         if self.database: await self.database.close()

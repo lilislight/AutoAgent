@@ -21,7 +21,7 @@ PROJECTION_TABLES = (
 )
 
 BUSINESS_FIELDS = frozenset({
-    "input", "output", "context", "mapped_input", "aggregate_output", "request",
+    "input", "raw_input", "output", "context", "mapped_input", "aggregate_output", "request",
     "response", "metrics", "origin", "patch", "pending_context_patch", "signals",
     "resume_receipts", "resume_receipt_frontiers", "cancel_origin", "pending_recovery",
     "reused_calls", "command_inputs", "reason", "cancel_reason",
@@ -73,10 +73,14 @@ def light_record(item, *, availability=False):
         if isinstance(key, tuple):
             key = '/' + '/'.join(part.replace('~', '~0').replace('/', '~1') for part in key)
         field = key
+        context_value = False
         if (key == "value" and isinstance(item.get("op"), str)
                 and isinstance(item.get("path"), list) and item["path"]):
             field = item["path"][-1]
-        if field == "pending_recovery":
+            context_value = item["path"][:2] in (["session", "context"], ["invocation", "context"])
+        if context_value:
+            result[key] = True if availability and value is not None else None
+        elif field == "pending_recovery":
             result[key] = value is not None
         elif field in {"error", "fault"}:
             result[key] = _error_metadata(value)
@@ -87,11 +91,17 @@ def light_record(item, *, availability=False):
     return result
 
 
-def event_metadata(event):
+def event_metadata(event, *, include_delta=True):
     """Read Core-owned immutable metadata without materializing business values."""
     record = {key:getattr(event,key) for key in ('schema_version','id','session_id',
-        'invocation_id','sequence','event_name','payload','delta','occurred_at_us')}
-    return light_record(record, availability=event.event_name in ('invocation.forked','fork.state_imported'))
+        'invocation_id','sequence','event_name','payload','occurred_at_us')}
+    if event.event_name == 'signal.accepted':
+        record['payload'] = {field.name: getattr(event.payload, field.name) for field in fields(event.payload)
+                             if field.name != 'payload'}
+    if include_delta:
+        record['delta'] = event.delta
+    availability = event.event_name in ('invocation.forked', 'fork.state_imported')
+    return light_record(record, availability=availability)
 
 
 class ProjectionBatch:
@@ -152,7 +162,13 @@ class ProjectionBatch:
             event["event_name"],
             event["occurred_at_us"],
         )
-        ref = lambda *path: source("runtime_event", event["id"], path)
+        standard = event.get('recording_mode') == 'standard'
+
+        def ref(*path):
+            if standard and path != ('payload', 'metrics') and (path[0] != 'payload' or name in (
+                    'input.mapped', 'operator_call.started', 'operator_call.completed', 'node_occurrence.completed')):
+                return None
+            return source('runtime_event', event['id'], path)
         sess = await self.get("sessions", session_id=sid)
         await self.put(
             "sessions",
@@ -173,6 +189,9 @@ class ProjectionBatch:
         changes = []
 
         def change(typ, identity, values):
+            if standard:
+                values = {key: value for key, value in values.items() if key != 'stage' and
+                          (key != 'phase' or name == 'node.faulted')}
             if values:
                 changes.append((typ, identity, values))
 
@@ -194,7 +213,7 @@ class ProjectionBatch:
                     "recovery_pending": False,
                     "started_at_us": stamp,
                     "last_sequence": seq,
-                    "input_ref": ref("payload", "input") if name == 'invocation.started' else ref('delta','operations',1,'value','input'),
+                    "input_ref": ref("payload", "input") if name == 'invocation.started' or standard else ref('delta','operations',1,'value','input'),
                 },
             )
 
@@ -210,8 +229,8 @@ class ProjectionBatch:
                 "recovery_attempts": value.get("recovery_attempts", 0),
             }
             for key in ("ready_at_us", "started_at_us", "completed_at_us"):
-                if key in value:
-                    defaults[key] = value[key]
+                if standard or key in value:
+                    defaults[key] = value.get(key)
             workspace = value.get('execution', {})
             defaults["phase"] = workspace.get("phase", "none")
             if previous is None and 'input_mapped' in workspace.get('completed_stages', ()):
@@ -308,6 +327,7 @@ class ProjectionBatch:
                     error_code=value["error"].get("code"),
                 )
             if path is not None:
+                values['start_event_id'] = event['id']
                 for field in ('input','output','error'):
                     if value.get(field) is not None:
                         values[field+'_ref'] = ref(*path,field)
@@ -337,6 +357,8 @@ class ProjectionBatch:
                 for field in ('request','response'):
                     if value.get(field) is not None:
                         values[field+'_ref'] = ref(*path,field)
+                if wid in payload.get('wait_requests', {}):
+                    values['request_ref'] = ref('payload', 'wait_requests', wid)
             await self.put("waits", {"invocation_id": iid, "wait_id": wid}, values)
             if not previous or previous["status"] != values["status"]:
                 change(
@@ -493,104 +515,62 @@ class ProjectionBatch:
                         {"ownership_phase": unit["phase"], "parent_invocation_id": iid},
                     )
 
-        for index, operation in enumerate(
-            (event.get("delta") or {}).get("operations", [])
-        ):
-            path, value = operation["path"], operation.get("value")
-            if operation["op"] == "remove":
-                if (
-                    len(path) == 4
-                    and path[:2] == ["invocation", "scheduler"]
-                    and path[2] in ("resolutions", "boundary_resolutions")
-                ):
-                    change("edge", path[3], {"consumed": True})
-                continue
-            if path == ["invocation"]:
+        from .projection_facts import projection_facts
+
+        for kind, identity, value, path, _ in projection_facts(event):
+            if kind == "route_removed":
+                change("edge", identity, {"consumed": True})
+            elif kind == "invocation_snapshot":
                 values = {
-                    k: value[k]
-                    for k in (
-                        "status",
-                        "pending_outcome",
-                        "control_state",
-                        "recovery_count",
-                        "last_recovery_id",
-                        "started_at_us",
-                        "completed_at_us",
-                    )
-                    if k in value
+                    key: value[key]
+                    for key in ("status", "pending_outcome", "control_state", "recovery_count",
+                                "last_recovery_id", "started_at_us", "completed_at_us")
+                    if key in value
                 }
-                values['recovery_pending'] = bool(value.get('pending_recovery'))
-                if name in ('invocation.forked','fork.state_imported'):
-                    for field in ('input','output','error'):
+                values["recovery_pending"] = bool(value.get("pending_recovery"))
+                if name in ("invocation.forked", "fork.state_imported"):
+                    for field in ("input", "output", "error"):
                         if value.get(field) is not None:
-                            values[field+'_ref'] = ref('delta','operations',index,'value',field)
-                if name == 'invocation.reopened':
+                            values[field + "_ref"] = ref("payload", field) if standard else ref(*path, field)
+                if name == "invocation.reopened":
                     values.update(error_ref=None, error_type=None, error_code=None, output_ref=None)
                 await self.put("invocations", {"invocation_id": iid}, values)
                 if "status" in value:
                     change("invocation", iid, {"status": value["status"]})
-                await scheduler(
-                    value.get("scheduler", {}),
-                    ("delta", "operations", index, "value", "scheduler"),
-                )
+                await scheduler(value.get("scheduler", {}), (*path, "scheduler"))
                 for item in value.get("child_plans", {}).values():
                     await plan(item)
-            elif path == ['invocation', 'pending_recovery']:
-                await self.put('invocations', {'invocation_id':iid}, {'recovery_pending':bool(value)})
-            elif path[:2] == ["invocation", "child_plans"] and len(path) == 3:
-                await plan(value)
-            elif path[:2] == ["invocation", "scheduler"] and len(path) >= 4:
-                field, identity = path[2:4]
-                if field == "occurrences":
-                    if len(path) == 4:
-                        await node(
-                            identity, value, ("delta", "operations", index, "value")
-                        )
-                    elif path[4:] == ["execution", "phase"] or (
-                        path[4:] == ["execution"] and isinstance(value, dict)
-                    ):
-                        previous = await self.get(
-                            "node_executions", invocation_id=iid, occurrence_id=identity
-                        )
-                        phase = value if len(path) == 6 else value.get("phase", "none")
-                        await self.put(
-                            "node_executions",
-                            {"invocation_id": iid, "occurrence_id": identity},
-                            {"phase": phase},
-                        )
-                        if not previous or previous.get("phase") != phase:
-                            change("node", identity, {"phase": phase})
-                elif field == "operator_calls":
-                    if len(path) == 4:
-                        await call(identity, value)
-                    elif path[4] in (
-                        "status",
-                        "completed_at_us",
-                        "execution_duration_ns",
-                    ):
-                        await self.put(
-                            "operator_calls",
-                            {"invocation_id": iid, "call_id": identity},
-                            {path[4]: value},
-                        )
-                elif field == "waits" and len(path) == 4:
-                    await wait(identity, value)
-                elif (
-                    field in ("resolutions", "boundary_resolutions") and len(path) == 4
-                ):
-                    edge(identity, value)
-            elif (
-                len(path) == 2
-                and path[0] == "invocation"
-                and path[1]
-                in ("status", "pending_outcome", "control_state", "started_at_us", "completed_at_us")
-            ):
-                values = {path[1]: value}
-                if path[1] == "pending_outcome" and value in ("failed", "cancelled"):
+            elif kind == "invocation_field":
+                if identity == "pending_recovery":
+                    await self.put("invocations", {"invocation_id": iid}, {"recovery_pending": bool(value)})
+                    continue
+                values = {identity: value}
+                if identity == "pending_outcome" and value in ("failed", "cancelled"):
                     values["output_ref"] = None
                 await self.put("invocations", {"invocation_id": iid}, values)
-                if path[1] in ("status", "pending_outcome", "control_state"):
-                    change("invocation", iid, {path[1]: value})
+                if identity in ("status", "pending_outcome", "control_state"):
+                    change("invocation", iid, {identity: value})
+            elif kind == "child_plan":
+                await plan(value)
+            elif kind == "child_phase":
+                child_id, phase = value["invocation_id"], value["phase"]
+                await self.put("invocations", {"invocation_id": child_id}, {"ownership_phase": phase})
+                change("invocation", child_id, {"ownership_phase": phase, "parent_invocation_id": iid})
+            elif kind == "node":
+                await node(identity, value, path)
+            elif kind == "node_phase":
+                previous = await self.get("node_executions", invocation_id=iid, occurrence_id=identity)
+                await self.put("node_executions", {"invocation_id": iid, "occurrence_id": identity}, {"phase": value})
+                if not previous or previous.get("phase") != value:
+                    change("node", identity, {"phase": value})
+            elif kind == "call":
+                await call(identity, value)
+            elif kind == "call_field":
+                await self.put("operator_calls", {"invocation_id": iid, "call_id": identity}, value)
+            elif kind == "wait":
+                await wait(identity, value)
+            elif kind == "route":
+                edge(identity, value)
 
         if name == 'fork.state_imported' or name == 'invocation.forked' and payload.get('initialization_events',1) == 1:
             graph = meta.tables['graph_changes']
@@ -636,6 +616,7 @@ class ProjectionBatch:
                 {"invocation_id": iid, "call_id": cid},
                 {
                     "operator_definition_id": operator_definition_id,
+                    "start_event_id": event['id'],
                     "input_ref": ref("payload", "input"),
                 },
             )
@@ -670,7 +651,7 @@ class ProjectionBatch:
                 {"invocation_id": iid, "occurrence_id": oid},
                 {
                     "output_ref": ref("payload", "output"),
-                    "metrics_ref": ref("payload", "metrics"),
+                    "metrics_ref": ref("payload", "metrics") if not standard or payload.get('metrics') else None,
                 },
             )
             await outgoing(

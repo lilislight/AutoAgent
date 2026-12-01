@@ -50,12 +50,12 @@ class ScenarioContext:
         return await self._host.get_execution_view(iid, read_limit=self._options.read_limit)
 
     async def invoke(self, workflow_id, value, *, entry_node_id, revision_id=None,
-                     session='default', until='terminal', timeout=None):
+                     session='default', until='terminal', timeout=None, recording_mode='debug'):
         if not isinstance(session, str) or not session: raise ValueError('Session alias must be nonempty.')
         sid = self._sessions.setdefault(session, str(uuid4()))
         async def submit():
             ref = await self._host.execute_json(workflow_id, json_copy(value), revision_id=revision_id,
-                entry_node_id=entry_node_id, session_id=sid)
+                entry_node_id=entry_node_id, session_id=sid, recording_mode=recording_mode)
             self._roots[ref.invocation_id] = ref
             return ref
         async with asyncio.timeout(timeout):

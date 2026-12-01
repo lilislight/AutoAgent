@@ -199,4 +199,43 @@ class Conversation(Model):
             segments=(*before, HistorySegment(start=start, end=end, replacement=items), *after)))
 
 
+def conversation_changes(before: Conversation | None, after: Conversation):
+    """Write newly committed Items and only changed history metadata."""
+    from autoagent.core import ContextOperation
+
+    root = ("agent_conversation",)
+    if before is None or "view" not in before.model_fields_set:
+        return (ContextOperation.set(root, after.model_dump(mode="json")),)
+    changes = []
+    for name in ("items", "origins"):
+        previous, current = getattr(before, name), getattr(after, name)
+        if len(current) > len(previous):
+            changes.append(ContextOperation.extend((*root, name),
+                tuple(item.model_dump(mode="json") for item in current[len(previous):])))
+    if before.view.generation != after.view.generation:
+        changes.append(ContextOperation.set((*root, "view"), after.view.model_dump(mode="json")))
+    elif before.view != after.view:
+        old, new = before.view.segments, after.view.segments
+        path = (*root, "view", "segments")
+        if len(old) == len(new):
+            changes.append(ContextOperation.replace_at(path, len(new) - 1, new[-1].model_dump(mode="json")))
+        else:
+            changes.append(ContextOperation.extend(path, tuple(segment.model_dump(mode="json")
+                                                               for segment in new[len(old):])))
+    for name in ("token_anchor", "pending", "plan"):
+        old, new = getattr(before, name), getattr(after, name)
+        if old != new:
+            changes.append(ContextOperation.set((*root, name), new.model_dump(mode="json") if new is not None else None))
+    for name in ("runtime_times", "runtime_plans"):
+        old, new = getattr(before, name), getattr(after, name)
+        for key in sorted(old.keys() - new.keys()):
+            changes.append(ContextOperation.delete((*root, name, key)))
+        for key, value in new.items():
+            if key not in old or old[key] != value:
+                if name == "runtime_plans" and value is not None:
+                    value = value.model_dump(mode="json")
+                changes.append(ContextOperation.set((*root, name, key), value))
+    return tuple(changes)
+
+
 __all__ = ["HistoryRoute", "HistoryOrigin", "HistorySegment", "ContextView", "TokenAnchor", "Conversation"]

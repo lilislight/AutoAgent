@@ -283,6 +283,13 @@ class WorkflowExecutor:
         node = workflow.node(occurrence.node_id)
         metrics = None
         phase = "input_mapping"
+        failed_unit_index = None
+
+        def note_unit_error(index):
+            nonlocal failed_unit_index
+            if failed_unit_index is None:
+                failed_unit_index = index
+
         async def emit(payload):
             return await self._emit(session_id, invocation_id, payload)
         def current_execution():
@@ -298,7 +305,7 @@ class WorkflowExecutor:
                 and call.error is not None and call.error.type != "CancelledError"), None)
             if failed_call is not None:
                 error = replace(failed_call.error, phase="operator")
-                await emit(NodeFaulted(occurrence_id, "operator", error))
+                await emit(NodeFaulted(occurrence_id, "operator", error, failed_unit_index=failed_call.unit_index))
                 await self._finish_node_error(workflow, node, session_id, occurrence_id, error)
                 return
             if "aggregated" in execution.completed_stages:
@@ -357,10 +364,12 @@ class WorkflowExecutor:
                     if isinstance(node.executable, Capability):
                         execution_options['resolve_unit'] = resolve_unit
                     execution_options['previous_calls'] = {item.unit_index: item for item in calls}
-                    if type(self._node_executor) is NodeExecutor and (node.map is None or node.map.aggregate is None):
-                        # This path forwards accepted immutable Call records below;
-                        # no user aggregator consumes the transient Python outputs.
-                        execution_options['_retain_outputs'] = False
+                    if type(self._node_executor) is NodeExecutor:
+                        if node.map is not None:
+                            execution_options['_on_unit_error'] = note_unit_error
+                        if node.map is None or node.map.aggregate is None:
+                            # Forward accepted Call records without retaining transient outputs.
+                            execution_options['_retain_outputs'] = False
                     result = await self._node_executor.execute(executable_node, occurrence_id, mapped,
                         invocation_context=invocation_context, session_context=session_context,
                         on_call_event=emit, on_stream_chunk=emit_chunk if node.user_events is not None else None,
@@ -441,7 +450,12 @@ class WorkflowExecutor:
                 for call in self._occurrence_calls(session_id, occurrence_id):
                     if call.status == 'running':
                         await emit(OperatorCallFailed(call.id, error))
-            await emit(NodeFaulted(occurrence_id, phase, error))
+            if phase == 'operator' and failed_unit_index is None:
+                latest_calls = {call.unit_index: call for call in self._occurrence_calls(session_id, occurrence_id)}
+                failed_unit_index = next((call.unit_index for call in latest_calls.values()
+                    if call.status == 'failed' and call.retry_at_us is None and call.error is not None
+                    and call.error.type == error.type and call.error.message == error.message), None)
+            await emit(NodeFaulted(occurrence_id, phase, error, failed_unit_index=failed_unit_index))
             await self._finish_node_error(workflow, node, session_id, occurrence_id, error)
 
     async def _finish_node_error(self, workflow, node, session_id, occurrence_id, error):
@@ -1018,16 +1032,10 @@ class WorkflowExecutor:
             if source.status == "completed":
                 result[activation.edge_id] = materialize(source.output)
             elif source.error is not None:
-                latest_calls = {call.unit_index: call for call in invocation.scheduler.operator_calls.values()
-                    if call.occurrence_id == source.id}
-                failed_unit = next((call.unit_index for call in latest_calls.values()
-                    if call.status == "failed"
-                    and call.error is not None and source.error.phase == "operator"
-                    and call.error.type == source.error.type and call.error.message == source.error.message), None)
                 result[activation.edge_id] = {
                     "node_id": source.node_id, "occurrence_id": source.id,
                     "error": {"type": source.error.type, "message": source.error.message,
-                        "phase": source.error.phase, "unit_index": failed_unit},
+                        "phase": source.error.phase, "unit_index": source.failed_unit_index},
                     "input": materialize(source.raw_input),
                 }
             else:

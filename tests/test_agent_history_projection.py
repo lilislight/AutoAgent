@@ -231,9 +231,15 @@ class ResumedRequestTests(unittest.IsolatedAsyncioTestCase):
             completed = stamp_response(response, route(), original_stage)
             service.state = service.state.model_copy(update={"snapshot_id": "resumed-stage", "settings":
                 service.state.settings.model_copy(update={"model": service.state.settings.model.model_copy(update={"model": "model-b"})})})
-            llm = next(node for node in agent_workflow().nodes if node.id == "llm_call")
+            workflow = agent_workflow()
+            build = next(node for node in workflow.nodes if node.id == "build_request")
+            llm = next(node for node in workflow.nodes if node.id == "llm_call")
+            binding = await build.output_binding(OutputBindingContext(invocation_context={}, session_context={},
+                output=prepared.model_dump(mode="json")))
+            turn = next(op.value for op in binding.invocation if op.path == ("agent", "prepared"))
+            self.assertNotIn("request", turn)
             for output, expected in ((completed, route().model_dump(mode="json")), (response, None)):
-                context = OutputBindingContext(invocation_context={"agent": {"prepared": prepared.model_dump(mode="json"),
+                context = OutputBindingContext(invocation_context={"agent": {"prepared": turn,
                     "request_snapshot_id": original_stage}}, session_context={}, output=output.model_dump(mode="json"),
                     self_handle=RuntimeHandle(session_id="session", invocation_id="invocation", workflow_id="agent", workflow_revision_id="revision"))
                 patch = await llm.output_binding(context)

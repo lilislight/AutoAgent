@@ -94,6 +94,8 @@ class Runtime:
         self.workflow_irs = {}
         self.workflow_ids = {}
         self.resident = {}
+        self.recording_modes = {}
+        self.next_recording_modes = {}
         self.fork_tasks = {}
         self.owners = {}
         self.residency = None
@@ -101,7 +103,7 @@ class Runtime:
         self.recovery_tasks = {}
         self.recovery_requests = {}
         self.needs_recovery = set()
-        self.repository = RuntimeRepository(sink=self)
+        self.repository = RuntimeRepository(state_sink=self, record_delta=self._record_delta)
         self.app = AutoAgentApp(
             max_operator_concurrency=settings.max_operator_concurrency,
             runtime_repository=self.repository,
@@ -250,7 +252,14 @@ class Runtime:
             raise HostError(f"Conflicting Operator implementations: {operator.id}")
         self.definitions[operator.id] = definition
 
-    async def append(self, event):
+    def _recording_mode(self, session_id, name):
+        previous = self.recording_modes.get(session_id, self.settings.persistence.recording_mode)
+        return self.next_recording_modes.get(session_id, previous) if name in ('session.opened', 'invocation.started') else previous
+
+    def _record_delta(self, session_id, name):
+        return self._recording_mode(session_id, name) == 'debug'
+
+    async def append_state(self, event, candidate, previous, operations):
         await self.extensions.call("before_event", event)
         definition_id = None
         if event.event_name in ("operator_call.started", "capability.resolved"):
@@ -270,12 +279,25 @@ class Runtime:
                         f"Operator has no registered historical definition: {operator_id}"
                     )
                 definition_id = definition.definition_id
+        recovery = None
+        previous_mode = self.recording_modes.get(event.session_id, self.settings.persistence.recording_mode)
+        starting = event.event_name in ('session.opened', 'invocation.started')
+        recording = 'standard' if event.delta is None else 'debug'
+        if recording == 'standard':
+            from autoagent.core.runtime.recovery_state import standard_state_records
+            seed = (event.event_name == 'invocation.started' and previous.invocation is not None and
+                    previous_mode == 'debug')
+            workflow = self.workflow_irs[candidate.invocation.workflow_revision_id] if candidate.invocation else None
+            recovery = standard_state_records(event, candidate, previous, operations, workflow, seed=seed)
         size = await self.persistence.append_runtime_event(
-            event, operator_definition_id=definition_id
-        )
+            event, operator_definition_id=definition_id, recovery=recovery, operations=operations)
         await self.extensions.call("after_event", event)
+        if starting:
+            self.recording_modes[event.session_id] = recording
+        units = tuple(unit.child_session_id for unit in event.payload.units) if event.event_name == "child_invocation.planned" else ()
+        for session_id in units:
+            self.recording_modes[session_id] = recording
         if self.residency is not None:
-            units = tuple(unit.child_session_id for unit in event.payload.units) if event.event_name == "child_invocation.planned" else ()
             self.residency.loop.call_soon_threadsafe(
                 self._notice, event.session_id, units, size
             )
@@ -308,6 +330,11 @@ class Runtime:
 
     def forget(self, sid):
         ref = self.resident.pop(sid, None)
+        self.recording_modes.pop(sid, None)
+        self.next_recording_modes.pop(sid, None)
+        for child, root in self.owners.items():
+            if root == sid:
+                self.recording_modes.pop(child, None)
         if ref is not None:
             self.needs_recovery.discard(ref.invocation_id)
             for extension in self.extensions.items.values():
@@ -382,9 +409,13 @@ class Runtime:
             if not root.terminal:
                 self.needs_recovery.add(ref.invocation_id)
             self.resident[ref.session_id] = ref
+            member_ids = {item.session_id for item in graph.sessions}
             for item in graph.sessions:
-                if item.session_id != ref.session_id:
-                    self.owners[item.session_id] = ref.session_id
+                if item.state.invocation is not None:
+                    member_ids.update(unit.session_id for plan in item.state.invocation.child_plans.values()
+                                      for unit in plan.units)
+            self.recording_modes.update(dict.fromkeys(member_ids, bundle['recording_mode']))
+            self.owners.update(dict.fromkeys(member_ids - {ref.session_id}, ref.session_id))
             anchor = RuntimeGraphCheckpoint.from_record(bundle["checkpoint"]) if bundle["checkpoint"] else None
             self.residency.installed(ref.session_id, version=anchor.version if anchor else None, load_ms=(time.monotonic() - started) * 1000)
             entry = self.residency.entry(ref.session_id)
@@ -405,6 +436,7 @@ class Runtime:
         states = (
             {item.session_id: item.state for item in anchor.sessions} if anchor else {}
         )
+        states.update(bundle.get('materialized_states', {}))
         reducer = StateReducer()
         for sid, records in bundle["events"].items():
             restored = reducer.reduce(
@@ -467,9 +499,14 @@ class Runtime:
                     from autoagent.core import RecoverySource
                     await self.persistence.flush()
                     bundle = await self.persistence.read_recovery_bundle(ref.invocation_id, full_history=True)
-                    source = await asyncio.to_thread(RecoverySource.from_events,
-                        (RuntimeEvent.from_record(record) for records in bundle['events'].values() for record in records))
-                    del bundle
+                    if bundle.get('materialized_states'):
+                        source = await asyncio.to_thread(RecoverySource.from_records,
+                            bundle['materialized_states'], bundle['recovery_evidence'])
+                    else:
+                        anchor = RuntimeGraphCheckpoint.from_record(bundle['checkpoint']) if bundle['checkpoint'] else None
+                        source = await asyncio.to_thread(RecoverySource.from_events,
+                            (RuntimeEvent.from_record(record) for records in bundle['events'].values() for record in records),
+                            initial_states={state.session_id: state.state for state in anchor.sessions} if anchor else None)
                 operation = self.app.arecover(ref, source=source, request_id=request_id, expected_version=expected_version)
                 source = None
                 result = await operation
@@ -514,6 +551,17 @@ class Runtime:
         self.saved_shutdown_checkpoint = checkpoint
         if checkpoint is not None:
             for graph in checkpoint.graphs:
+                mode = self.recording_modes.get(graph.root_session_id, self.settings.persistence.recording_mode)
+                if mode == 'standard' and any(
+                        inv.status == 'running' and any(item.status == 'running' for item in inv.scheduler.occurrences.values())
+                        for member in graph.sessions if (inv := member.state.invocation) is not None):
+                    # Shutdown can interrupt a Node halfway through its Map.
+                    # Snapshot the committed recovery view instead of its live payloads.
+                    await self.persistence.flush()
+                    root = next(member.state.invocation for member in graph.sessions
+                                if member.session_id == graph.root_session_id)
+                    bundle = await self.persistence.read_recovery_bundle(root.id)
+                    graph = await asyncio.to_thread(self._restore_graph, bundle)
                 await self.save_checkpoint(graph, reason="shutdown")
         await self.persistence.flush()
         if cleanup_error is not None:

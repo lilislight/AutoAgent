@@ -8,26 +8,28 @@ import time
 from dataclasses import dataclass
 from contextlib import asynccontextmanager
 from functools import lru_cache
+from types import SimpleNamespace
 from uuid import uuid4
 
-from sqlalchemy import event, insert, inspect, select, text, tuple_, update
+from sqlalchemy import event, func, insert, inspect, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from .codec import DOMAIN, Encoded, EncodingMemo, assign, canonical, canonical_text, encode
+from .codec import DOMAIN, Encoded, EncodingMemo, artifact_body, assign, canonical, canonical_text, encode
 from .models import ConflictError, FormatError
 from .metadata import MetadataCache
 from .identities import SourceIdentities
 from .graph_metadata import WorkflowGraphCache, outgoing_edges
-from .projections import light_record
+from .projections import event_metadata, light_record
+from .projection_facts import observation_extras, trace_facts
 from .operational import OperationalBatch
 from .schema import DETAIL_TABLES, meta, PERSISTED_TABLES
 from autoagent.core.runtime.values import record_values
 
-FORMAT_VERSION = 7
-PROJECTION_VERSION = 5
+FORMAT_VERSION = 11
+PROJECTION_VERSION = 6
 SOURCES = {
     "workflow_revision": ("workflow_revisions", "revision_id", "snapshot_text"),
     "operator_definition": ("operator_definitions", "definition_id", "definition_text"),
@@ -58,6 +60,7 @@ class Prepared:
     binding: str | None = None
     anchor: bool = False
     texts: dict | None = None
+    recovery: object = None
 
 
 def source_texts(encoded, kind):
@@ -75,17 +78,133 @@ def source_texts(encoded, kind):
     return texts
 
 
+_BUSINESS_EVENTS = frozenset({
+    'invocation.started', 'invocation.settling', 'invocation.completed', 'invocation.failed',
+    'invocation.cancelled', 'node_occurrence.failed', 'node.faulted',
+    'node_occurrence.waiting', 'wait.resumed', 'command.awakened', 'operator_call.failed',
+    'invocation.forked', 'fork.state_imported',
+})
+_OMITTED_OBSERVATION_VALUES = {
+    'node_occurrence.started': 'input', 'input.mapped': 'mapped_input',
+    'operator_call.started': 'input', 'operator_call.completed': 'output',
+    'node.aggregated': 'output', 'output.bound': 'patch', 'node_occurrence.completed': 'output',
+}
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeObservation:
+    """The Standard Writer owns a compact observation and live projection metadata."""
+
+    id: str
+    session_id: str
+    invocation_id: str | None
+    sequence: int
+    event_name: str
+    light: dict
+    record: dict
+
+    @classmethod
+    def capture(cls, event, recovery, operations=None):
+        from autoagent.core.runtime.events import _payload_to_record
+
+        if operations is None:
+            operations = event.delta.operations if event.delta else ()
+        light = event_metadata(event, include_delta=False)
+        light['trace'] = trace_facts(operations, availability=event.event_name in ('invocation.forked', 'fork.state_imported'))
+        if event.event_name == 'node_occurrence.completed' and event.payload.metrics is not None:
+            light['payload']['metrics'] = {key: event.payload.metrics[key] for key in ('call_count', 'peak_parallelism')
+                                            if key in event.payload.metrics}
+        name = event.event_name
+        payload = _payload_to_record(event.payload) if name in _BUSINESS_EVENTS else dict(light['payload'])
+        omitted = _OMITTED_OBSERVATION_VALUES.get(name)
+        if omitted:
+            payload.pop(omitted, None)
+        if name == 'signal.accepted' and event.payload.origin is not None:
+            payload['origin'] = dict(event.payload.origin)
+        if name in ('invocation.forked', 'fork.state_imported'):
+            values = recovery.rendered_values()
+            payload.update({field: values['invocation', field] for field in ('input', 'output', 'error')
+                            if ('invocation', field) in values})
+            wait_requests = {path[3]: wait['request'] for path, wait in values.items()
+                             if len(path) == 4 and path[:3] == ('invocation', 'scheduler', 'waits')
+                             and wait['status'] == 'waiting'}
+            if wait_requests:
+                payload['wait_requests'] = wait_requests
+                light['payload']['wait_requests'] = dict.fromkeys(wait_requests)
+        record = {key: value for key, value in light.items() if key not in ('trace', 'payload')}
+        record.update(delta=None, payload=payload)
+        light['recording_mode'] = 'standard'
+        return cls(event.id, event.session_id, event.invocation_id, event.sequence, event.event_name, light, record)
+
+    @property
+    def payload(self):
+        return SimpleNamespace(**self.light['payload'])
+
+    def to_record(self):
+        return self.record
+
+    def observation_text(self):
+        record = {}
+        if self.light['trace']:
+            record['trace'] = self.light['trace']
+        if self.event_name in _BUSINESS_EVENTS:
+            supplemental = observation_extras(self.record['payload'], self.light['payload'], self.event_name)
+            if supplemental:
+                record['metadata'] = supplemental
+        return canonical_text(record)
+
+
+class PreparedBatch(list):
+    state_batch = None
+
+
+def prepare_observation(record, threshold, memo):
+    """Serialize a compact observation directly when it cannot own Artifacts."""
+    payload = canonical_text(record['payload'])
+    payload_size = len(payload.encode())
+    if payload_size >= threshold:
+        encoded = encode(record, 'runtime_event', threshold, memo)
+        return encoded, source_texts(encoded, 'runtime_event')
+    header = {key: value for key, value in record.items() if key not in ('payload', 'delta')}
+    size = payload_size + len(canonical(header)) + len(',"delta":null,"payload":')
+    return Encoded(header, [], {}, size), {'payload_text': payload, 'delta_text': None}
+
+
 def prepare(entries, config):
     memo = EncodingMemo(config.encoding_cache_bytes)
-    result = []
+    result = PreparedBatch()
     size, seen = 0, set()
+    prefix_sizes = []
     for entry in entries:
+        recovery = getattr(entry, 'recovery', None)
         with record_values(memo.record_value):
-            record = entry.value.to_record()
-        encoded = encode(record, entry.kind, config.artifact_threshold_bytes, memo)
+            if recovery is None:
+                record = entry.value.to_record()
+                if entry.kind == "runtime_event" and record.get("event_name") == "signal.accepted":
+                    light = event_metadata(entry.value)
+                else:
+                    light = (light_record(record, availability=entry.kind == "checkpoint" or
+                                     record.get('event_name') in ('invocation.forked', 'fork.state_imported'))
+                             if entry.kind in ('runtime_event', 'checkpoint') else
+                             {key: value for key, value in record.items() if key != 'payload'}
+                             if entry.kind == 'user_event' else {})
+            else:
+                light = entry.value.light
+                record = entry.value.to_record()
+        if recovery is None:
+            encoded = encode(record, entry.kind, config.artifact_threshold_bytes, memo)
+            texts = source_texts(encoded, entry.kind)
+        else:
+            from .recovery_state import prepare_state
+            encoded, texts = prepare_observation(record, config.artifact_threshold_bytes, memo)
+            observation = entry.value.observation_text()
+            texts['observation_text'] = observation
+            encoded.encoded_bytes += len(observation.encode())
+            with record_values(memo.record_value):
+                recovery = prepare_state(recovery)
+        artifacts = encoded.artifacts
         addition = encoded.encoded_bytes - sum(
-            len(a["body"]) for h, a in encoded.artifacts.items() if h in seen
-        )
+            len(artifacts[h]['body']) for h in artifacts.keys() & seen)
         if result and size + addition > config.batch_bytes:
             break
         result.append(
@@ -93,17 +212,28 @@ def prepare(entries, config):
                 entry.kind,
                 entry.identity,
                 encoded,
-                light_record(record, availability=entry.kind == "checkpoint" or record.get('event_name') in ('invocation.forked','fork.state_imported'))
-                if entry.kind in ("runtime_event", "checkpoint") else
-                {key: value for key, value in record.items() if key != "payload"}
-                if entry.kind == "user_event" else {},
+                light,
                 entry.binding,
                 entry.anchor,
-                source_texts(encoded, entry.kind),
+                texts,
+                recovery,
             )
         )
         size += addition
-        seen.update(encoded.artifacts)
+        prefix_sizes.append(size)
+        seen.update(artifacts)
+    if any(entry.recovery is not None for entry in result):
+        from .recovery_state import prepare_state_batch
+
+        while True:
+            positions = [(entry.light['session_id'], entry.recovery) for entry in result
+                         if entry.recovery is not None and
+                         (entry.recovery.advance or entry.recovery.values or entry.recovery.reset)]
+            result.state_batch = prepare_state_batch(positions, config.artifact_threshold_bytes)
+            total = prefix_sizes[len(result) - 1] + result.state_batch.size
+            if total <= config.batch_bytes or len(result) == 1:
+                break
+            del result[max(1, len(result) // 2):]
     return result
 
 
@@ -133,7 +263,9 @@ class Storage:
         self._committing_batch = None
         self._committing_projection = None
         self._committing_artifacts = set()
+        self._committing_recovery_heads = None
         self.committed_invocations = set()
+        self.recovery_artifact_bytes = 0
 
     async def open(self):
         if self.read_only:
@@ -351,7 +483,7 @@ class Storage:
         name, key, _ = SOURCES[kind]
         if not self.identities.may_contain(kind, identity):
             return None
-        columns = (key, "operator_definition_id") if kind == "runtime_event" else (key,)
+        columns = (key, "operator_definition_id", "state_digest", "observation_text") if kind == "runtime_event" else (key,)
         return await self.row(conn, name, columns=columns, **{key: identity})
 
     async def definition_header(self, conn, kind, identity):
@@ -428,6 +560,7 @@ class Storage:
         cache, loading = {}, set()
 
         async def artifact(digest):
+            from .reading import array_chunks
             if digest in cache:
                 return cache[digest]
             if digest in loading:
@@ -436,17 +569,29 @@ class Storage:
             stored = await self.row(conn, "artifacts", hash=digest)
             if stored is None:
                 raise FormatError("Missing Artifact.")
-            value = json.loads(stored["body"])
-            for child in (
+            value, standalone = artifact_body(stored, digest)
+            if standalone:
+                loading.remove(digest)
+                cache[digest] = value
+                return value
+            children = {row.path: row.child_hash for row in (
                 await conn.execute(
                     select(deps)
                     .where(deps.c.parent_hash == digest)
                     .order_by(deps.c.slot)
                 )
-            ).mappings():
-                value = assign(
-                    value, child["path"], await artifact(child["child_hash"])
-                )
+            )}
+            chunks = array_chunks(value, stored['value_type'], children)
+            if chunks is None:
+                for path, child in children.items():
+                    value = assign(value, path, await artifact(child))
+            else:
+                value = []
+                for index, size in enumerate(chunks):
+                    block = await artifact(children[f'/{index}'])
+                    if not isinstance(block, list) or len(block) != size:
+                        raise FormatError('Array Artifact block length mismatch.')
+                    value.extend(block)
             data = canonical(value)
             if (
                 len(data) != stored["logical_bytes"]
@@ -502,8 +647,31 @@ class Storage:
 
     async def write_artifacts(self, conn, entries):
         """Prefetch each batch's hashes once; write bodies before dependencies."""
-        artifacts = {digest: value for entry in entries
-                     for digest, value in entry.encoded.artifacts.items()}
+        artifacts = {digest: value for entry in entries for digest, value in entry.encoded.artifacts.items()}
+        await self.write_artifact_values(conn, artifacts)
+
+    async def write_state_artifacts(self, conn, artifacts):
+        """Install standalone State bodies directly, with database deduplication."""
+        pending = [item for digest, item in artifacts.items()
+                   if digest not in self._committing_artifacts
+                   and self.metadata_cache.get(('artifact', (digest,))) is not True]
+        if not pending:
+            return 0
+        table = meta.tables['artifacts']
+        create = sqlite_insert if self.sqlite else pg_insert
+        statement = create(table).on_conflict_do_nothing(index_elements=[table.c.hash]).returning(func.length(table.c.body))
+        physical_bytes = 0
+        for start in range(0, len(pending), 500):
+            chunk = pending[start:start + 500]
+            result = await conn.scalars(statement, [
+                {key: value[key] for key in ('hash', 'value_type', 'logical_bytes', 'body')}
+                for value in chunk])
+            physical_bytes += sum(result)
+            if self._committing_recovery_heads is not None:
+                self._committing_artifacts.update(item['hash'] for item in chunk)
+        return physical_bytes
+
+    async def write_artifact_values(self, conn, artifacts):
         existing={digest for digest in artifacts if self.metadata_cache.get(('artifact',(digest,))) is True}
         hashes=list(artifacts.keys()-existing)
         table = meta.tables["artifacts"]
@@ -518,6 +686,7 @@ class Storage:
             {"parent_hash": value["hash"], "slot": index, "path": path, "child_hash": digest}
             for value in missing for index, (path, digest) in enumerate(value["deps"])])
         self._committing_artifacts.update(hashes)
+        return sum(len(value['body']) for value in missing)
 
     async def insert_rows(self, conn, name, rows):
         """Bound parameter groups while preserving input and dependency order."""
@@ -535,6 +704,7 @@ class Storage:
 
     async def write(self, entries):
         self._committing_projection = None
+        self._committing_recovery_heads = {}
         try:
             async with self.transaction() as conn:
                 order = await self.write_transaction(conn, entries)
@@ -543,6 +713,8 @@ class Storage:
             self.publish_projection_cache()
             for digest in self._committing_artifacts:
                 self.metadata_cache.put(('artifact',(digest,)),True)
+            for sid, head in self._committing_recovery_heads.items():
+                self.metadata_cache.put(('recovery_head', (sid,)), head)
             if self._committing_batch is not None:
                 self._committing_batch.publish()
                 self.committed_invocations = {
@@ -564,6 +736,7 @@ class Storage:
             self._committing_batch = None
             self._committing_projection = None
             self._committing_artifacts.clear()
+            self._committing_recovery_heads = None
 
     def publish_projection_cache(self):
         prepared, self._committing_projection = self._committing_projection, None
@@ -599,6 +772,9 @@ class Storage:
         sources, references, members = {}, [], []
         imported = False
         projected_events = []
+        recovery_positions = []
+        saved_checkpoints = []
+        completed_standard = set()
 
         async def flush_sources():
             for name, rows in sources.items():
@@ -666,8 +842,16 @@ class Storage:
                     operator_definition_id=entry.binding,
                     payload_text=entry.texts["payload_text"],
                     delta_text=entry.texts["delta_text"],
+                    observation_text=entry.texts.get("observation_text"),
+                    state_digest=None,
                 )
                 await batch.runtime(logical, order)
+                if entry.recovery is not None:
+                    data['state_digest'] = entry.recovery.digest
+                    if entry.recovery.advance or entry.recovery.values or entry.recovery.reset:
+                        recovery_positions.append((logical['session_id'], entry.recovery))
+                    if logical['event_name'] == 'invocation.completed':
+                        completed_standard.add(logical['invocation_id'])
                 if self.config and self.config.projection_mode == 'transactional':
                     projected_events.append((logical, order, entry.binding))
             elif entry.kind == "user_event":
@@ -726,6 +910,8 @@ class Storage:
             ]
             references.extend(refs)
             if entry.kind == "checkpoint":
+                if not entry.anchor:
+                    saved_checkpoints.append(entry.identity)
                 members.extend(
                     [
                         {
@@ -745,6 +931,20 @@ class Storage:
                 await flush_sources()
         await flush_sources()
         await self.projections(conn, batch)
+        completed_members = ()
+        if completed_standard:
+            from .recovery_state import completed_evidence_scopes
+            completed_members = await completed_evidence_scopes(conn, completed_standard)
+        if recovery_positions:
+            from .recovery_state import write_states
+            await write_states(self, conn, recovery_positions, entries.state_batch,
+                               discard=() if saved_checkpoints else completed_members)
+        if saved_checkpoints:
+            from .recovery_state import save_checkpoint_evidence
+            await save_checkpoint_evidence(conn, saved_checkpoints)
+        if completed_members:
+            from .recovery_state import release_completed_evidence
+            await release_completed_evidence(conn, completed_members)
         if imported:
             from .query_projections import reset
             await reset(conn)

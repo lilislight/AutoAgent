@@ -164,6 +164,26 @@ class RuntimeReducerTests(unittest.TestCase):
 
 
 class RepositoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_state_sink_retries_the_same_event_and_candidate(self):
+        """Lost storage acknowledgements retain the exact unpublished candidate."""
+        accepted = []
+
+        class Store:
+            async def append_state(self, event, state, previous, operations):
+                self_test.assertEqual(repository.state(event.session_id).sequence, 0)
+                accepted.append((event, state))
+                if len(accepted) == 1:
+                    raise OSError("ack lost")
+
+        self_test = self
+        repository = RuntimeRepository(state_sink=Store())
+        with self.assertRaises(RuntimeInfrastructureError):
+            await repository.commit(session_id="s", invocation_id=None, payload=SessionOpened({}))
+        await repository.settle("s")
+        self.assertIs(accepted[0][0], accepted[1][0])
+        self.assertIs(accepted[0][1], accepted[1][1])
+        self.assertIs(repository.state("s"), accepted[0][1])
+
     async def test_append_failure_keeps_visible_state_and_retries_same_event(self):
         """Ambiguous append retries preserve Event identity and hide candidate State."""
         class Store(RecordingSink):
@@ -235,6 +255,46 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StageRecoveryTests(unittest.TestCase):
+    def test_materialized_records_restore_every_call_boundary(self):
+        """Current records restore each Map boundary without retaining any Event or Delta."""
+        from autoagent.core.runtime.recovery_state import restore_state, state_records
+
+        class Store:
+            def __init__(self):
+                self.records = {}
+                self.completed_calls = 0
+
+            async def append_state(self, event, candidate, previous, operations):
+                self_test.assertIsNone(event.delta)
+                changes = state_records(event, candidate, previous, operations=operations)
+                for prefix in changes.reset:
+                    for key in tuple(self.records):
+                        if key[:len(prefix)] == prefix:
+                            del self.records[key]
+                self.records.update(changes.rendered_values())
+                restored = restore_state(self.records.items(), sequence=changes.sequence,
+                    event_id=changes.event_id, schema_version=changes.schema_version)
+                self_test.assertEqual(restored.to_record(), candidate.to_record())
+                if isinstance(event.payload, OperatorCallCompleted):
+                    self.completed_calls += 1
+
+        self_test = self
+        store = Store()
+
+        def mapped(context: InputMappingContext) -> list[Value]:
+            return [{'value': index} for index in range(context.invocation_input['value'])]
+
+        app = AutoAgentApp(runtime_repository=RuntimeRepository(state_sink=store))
+        try:
+            workflow = Workflow('materialized-call-state', nodes=[Node('entry', identity,
+                map=Map(max_parallelism=2), input_mapping=mapped)])
+            result = app.invoke(workflow, {'value': 4})
+            self.assertEqual(result.status, 'completed', result.error)
+            self.assertEqual(store.completed_calls, 4)
+            self.assertEqual(result.output, [{'value': index} for index in range(4)])
+        finally:
+            app.close()
+
     def test_successful_stages_are_not_reexecuted_after_checkpoint_restore(self):
         """Recover each successful hook/call boundary using its saved intermediate results."""
         for boundary in (InputMapped, OperatorCallCompleted, Aggregated, OutputBound, RoutingResolved):

@@ -52,7 +52,8 @@ class HistoryFixture(ProjectFixture):
     async def seed(self, host, *, large_value=True):
         self.refs = []
         for workflow, entry in (("cli-chain", "entry"), ("cli-echo", "entry"), ("cli-chain", "entry")):
-            ref = await host.execute(workflow, {"text": "history"}, session_id="history-conversation", entry_node_id=entry)
+            ref = await host.execute(workflow, {"text": "history"}, session_id="history-conversation", entry_node_id=entry,
+                                     recording_mode='debug')
             await host.join(ref)
             self.refs.append(ref)
         self.current = self.refs[-1]

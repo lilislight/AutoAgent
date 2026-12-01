@@ -231,16 +231,17 @@ class ProjectionCache:
             if not rows:
                 break
             references = meta.tables['artifact_refs']
-            page_refs = {row['event_id']: {} for row in rows}
-            for ref in await connection.raw.execute(select(
-                references.c.owner_id, references.c.path, references.c.artifact_hash
-            ).where(references.c.owner_kind == 'runtime_event',
-                    references.c.owner_id.in_(page_refs))):
-                page_refs[ref.owner_id][ref.path] = ref.artifact_hash
+            page_refs = {row['event_id']: {} for row in rows if row['observation_text'] is None}
+            if page_refs:
+                for ref in await connection.raw.execute(select(
+                    references.c.owner_id, references.c.path, references.c.artifact_hash
+                ).where(references.c.owner_kind == 'runtime_event',
+                        references.c.owner_id.in_(page_refs))):
+                    page_refs[ref.owner_id][ref.path] = ref.artifact_hash
             for row in rows:
                 from .projector_source import metadata_record
                 light = await metadata_record(self.writer.storage,connection.raw,'runtime_event',row['event_id'],
-                    row=row,refs=page_refs.pop(row['event_id']),
+                    row=row,refs=page_refs.pop(row['event_id'], None),
                     availability=row['event_name'] in ('invocation.forked','fork.state_imported'))
                 await apply(light,row['store_order'],row['operator_definition_id'])
             order=rows[-1]['store_order']

@@ -62,6 +62,41 @@ class PersistenceEncodingTests(unittest.TestCase):
         self.assertEqual(texts['delta_text'].encode(), delta)
         self.assertEqual(encoded.record, {'session_id': 's', 'invocation_id': 'i'})
 
+    def test_large_raw_input_reuses_its_existing_business_values(self):
+        """A NodeStarted state record references previously saved input instead of inlining it."""
+        value = {'text': 'shared context ' * 8192}
+        prior = encode({'payload': {'output': value}}, 'runtime_event', 8192, EncodingMemo(8192))
+        start = encode({'delta': {'operations': [dict(op='replace', path=['invocation', 'scheduler',
+            'occurrences', 'node'], value={'raw_input': {'incoming': {'source': value}}})]}},
+            'runtime_event', 8192, EncodingMemo(8192))
+
+        self.assertLess(len(canonical(start.record)), 512)
+        self.assertEqual(set(start.artifacts), set(prior.artifacts))
+        self.assertEqual(start.refs[0][0], '/delta/operations/0/value/raw_input/incoming/source/text')
+
+    def test_appending_an_item_reuses_complete_artifact_blocks(self):
+        """Large arrays retain their complete prefix blocks across append versions."""
+        values = [{'index': index, 'text': 'v' * 256} for index in range(512)]
+        original = encode({'output': values}, 'runtime_event', 8192, EncodingMemo(8192))
+        extended = encode({'output': [*values, {'index': 512}]}, 'runtime_event', 8192, EncodingMemo(8192))
+        self.assertTrue(set(original.artifacts) - {original.refs[0][1]} <= set(extended.artifacts))
+        newly_stored = set(extended.artifacts) - original.artifacts.keys()
+        self.assertLess(sum(len(extended.artifacts[key]['body']) for key in newly_stored), 256)
+        self.assertLess(sum(len(extended.artifacts[key]['deps']) for key in newly_stored), 16)
+
+    def test_equal_event_output_and_delta_share_one_subthreshold_artifact(self):
+        """Two views of the same committed output retain a single Artifact body."""
+        output = {"result": "text" * 500}
+        record = {"event_name": "operator_call.completed", "payload": {"output": output},
+            "delta": {"operations": [{"op": "replace",
+                "path": ["invocation", "scheduler", "operator_calls", "call", "output"], "value": dict(output)}]}}
+        encoded = encode(record, "runtime_event", 8192, EncodingMemo(8192))
+        refs = dict(encoded.refs)
+        self.assertEqual(refs["/payload/output"], refs["/delta/operations/0/value"])
+        self.assertEqual(len(encoded.artifacts), 1)
+        self.assertIsNone(encoded.record["payload"]["output"])
+        self.assertIsNone(encoded.record["delta"]["operations"][0]["value"])
+
     def test_key_memo_is_bounded_and_digests_remain_identical(self):
         """Limit short-key retention and preserve Artifact hashes across memo hits."""
         memo = EncodingMemo(8192)

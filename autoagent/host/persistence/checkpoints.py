@@ -2,11 +2,12 @@
 
 import hashlib
 
-from sqlalchemy import func, select, tuple_, update
+from sqlalchemy import case, func, select, tuple_, update
 
 from .codec import canonical
 from .models import ConflictError, Page
 from .queries import limit_value
+from .recovery_state import CHECKPOINT_RECORDS, checkpoint_evidence
 from .schema import meta
 
 
@@ -89,10 +90,10 @@ class Checkpoints:
 
     async def historical_bundle(self, sid, sequence, *, full_history=False):
         """Read one causal Event prefix, without installing or executing its state."""
-        events, invs, sessions, cp = (meta.tables[k] for k in
-            ('runtime_events', 'invocations', 'sessions', 'checkpoints'))
+        events, invs, sessions, cp, members = (meta.tables[k] for k in
+            ('runtime_events', 'invocations', 'sessions', 'checkpoints', 'checkpoint_sessions'))
         async with self.queries.view(control=True) as (conn, _, _, _):
-            target = (await conn.execute(select(events.c.invocation_id, events.c.store_order).where(
+            target = (await conn.execute(select(events.c.invocation_id, events.c.store_order, events.c.state_digest).where(
                 events.c.session_id == sid, events.c.sequence == sequence))).first()
             if target is None:
                 raise ValueError('The requested Event Sequence is unavailable in this Session.')
@@ -100,6 +101,19 @@ class Checkpoints:
                 raise ValueError('A Checkpoint requires an Event belonging to an Invocation.')
             root_id = await conn.scalar(select(invs.c.root_invocation_id).where(invs.c.invocation_id == target.invocation_id))
             root_sid = await conn.scalar(select(invs.c.session_id).where(invs.c.invocation_id == root_id))
+            if target.state_digest is not None:
+                exact = (await conn.execute(select(cp.c.checkpoint_id).join(members,
+                    members.c.checkpoint_id == cp.c.checkpoint_id).where(cp.c.root_session_id == root_sid,
+                    members.c.session_id == sid, members.c.sequence == sequence)
+                    .order_by(cp.c.captured_at_us.desc(), cp.c.checkpoint_id).limit(1))).scalar_one_or_none()
+                if exact is None:
+                    raise ValueError('This Standard position can only be reconstructed from a saved Checkpoint.')
+                anchor = await self.queries.storage.source(conn, 'checkpoint', exact)
+                captured, evidence = await checkpoint_evidence(self.queries.storage, conn, exact) if full_history else (set(), [])
+                return dict(root_session_id=root_sid, checkpoint=anchor, events={},
+                            checkpoint_recovery=(captured, evidence))
+            standard_end = await conn.scalar(select(func.max(events.c.sequence)).where(events.c.session_id == root_sid,
+                events.c.state_digest.is_not(None), events.c.store_order <= target.store_order))
             graph_sids = set((await conn.scalars(select(invs.c.session_id).where(invs.c.root_invocation_id == root_id))).all())
             bounds = dict((await conn.execute(select(events.c.session_id, func.max(events.c.sequence)).where(
                 events.c.session_id.in_(graph_sids), events.c.store_order <= target.store_order)
@@ -109,6 +123,8 @@ class Checkpoints:
             # Imported history can begin at an anchor rather than Event #1.
             for member_sid, start in starts.items():
                 bounds[member_sid] = max(bounds.get(member_sid, 0), start - 1)
+            if standard_end is not None:
+                starts[root_sid] = max(starts[root_sid], standard_end + 1)
             anchor = None
             candidates = (await conn.scalars(select(cp.c.checkpoint_id).where(cp.c.root_session_id == root_sid)
                 .order_by(*progress_order()))).all()
@@ -116,7 +132,7 @@ class Checkpoints:
                 positions = (await self._members(conn, [identity]))[identity]
                 root_member = next(m for m in positions if m['session_id'] == root_sid)
                 previous_invocation = root_member['invocation_id'] != root_id
-                if all(m['sequence'] <= bounds.get(m['session_id'], 0)
+                if (standard_end is None or root_member['sequence'] >= standard_end) and all(m['sequence'] <= bounds.get(m['session_id'], 0)
                     or previous_invocation and m['session_id'] not in graph_sids for m in positions):
                     anchor = await self.queries.storage.source(conn, 'checkpoint', identity)
                     if not full_history:
@@ -136,13 +152,32 @@ class Checkpoints:
                 histories[member_sid] = [await self.queries.storage.source(conn, 'runtime_event', identity) for identity in ids]
             return dict(root_session_id=root_sid, checkpoint=anchor, events=histories)
 
-    async def configure(self, conn, identity, pinned, reason, keep_latest):
+    async def require_recovery(self, conn, identity):
+        """Ensure a manual Standard Checkpoint captured the entire recoverable cut."""
+        cp, members, events = (meta.tables[name] for name in ('checkpoints', 'checkpoint_sessions', 'runtime_events'))
+        standard = await conn.scalar(select(events.c.state_digest).join(members,
+            (events.c.session_id == members.c.session_id) & (events.c.sequence == members.c.sequence))
+            .join(cp, (cp.c.checkpoint_id == members.c.checkpoint_id) & (cp.c.root_session_id == members.c.session_id))
+            .where(cp.c.checkpoint_id == identity))
+        if standard is None:
+            return
+        covered = select(CHECKPOINT_RECORDS.c.session_id).where(CHECKPOINT_RECORDS.c.checkpoint_id == identity,
+            CHECKPOINT_RECORDS.c.path == '[]')
+        missing = await conn.scalar(select(members.c.session_id).where(members.c.checkpoint_id == identity,
+            members.c.invocation_id.is_not(None), members.c.session_id.not_in(covered)).limit(1))
+        if missing is not None:
+            raise ConflictError('The Standard graph advanced while saving the Checkpoint. Capture it again.')
+
+    async def configure(self, conn, identity, pinned, reason, keep_latest, require_recovery=False):
         cp = meta.tables['checkpoints']
+        if require_recovery:
+            await self.require_recovery(conn, identity)
         values = {}
         if pinned:
             values['pinned'] = True
         if reason is not None:
-            values['created_reason'] = reason
+            values['created_reason'] = (reason if reason == 'debug_start' else
+                case((cp.c.created_reason == 'debug_start', cp.c.created_reason), else_=reason))
         if values:
             await conn.execute(update(cp).where(cp.c.checkpoint_id == identity).values(**values))
         root = await conn.scalar(select(cp.c.root_session_id).where(cp.c.checkpoint_id == identity))

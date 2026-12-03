@@ -1,0 +1,301 @@
+{
+  "prototype_version": "01.1",
+  "environment": {
+    "python_version": "3.11.2",
+    "platform": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "cpu_count": 2,
+    "trace_mode": "off",
+    "record_commits": false
+  },
+  "methodology_notes": [
+    "Workflow compilation and fixture construction are excluded from run timings unless explicitly named (d1a).",
+    "Each benchmark records all raw per-iteration wall_ms, cpu_ms, and peak_tracemalloc_mb samples (repeats=5..7); p95 is linear interpolation over small sample size and should be read alongside raw samples.",
+    "process_max_rss_mb_cumulative is Linux ru_maxrss (cumulative process high-water mark), not per-case delta; peak_tracemalloc_mb reflects per-run Python heap allocation peak.",
+    "No V2 comparison is included in 01.1 because V2 uses different persistence/state abstractions; fair cross-version comparison is deferred until B-class RuntimeState/CommitStore design settles."
+  ],
+  "benchmarks": [
+    {
+      "name": "d1a_rich_ctx_initial_freeze_only",
+      "notes": "One-time freeze of nested dict (1000 items) + 500 Pydantic models + 50 top-level keys.",
+      "warmup": 1,
+      "repeats": 5,
+      "units_per_run": 1,
+      "commits_per_run": 0,
+      "median_wall_ms": 33.833,
+      "p95_wall_ms": 35.095,
+      "median_cpu_ms": 33.71,
+      "throughput_units_per_sec": 29.6,
+      "max_peak_tracemalloc_mb": 0.7943,
+      "process_max_rss_mb_cumulative": 39.0,
+      "samples": {
+        "wall_ms": [
+          35.378,
+          33.833,
+          30.886,
+          33.962,
+          30.337
+        ],
+        "cpu_ms": [
+          35.284,
+          33.71,
+          30.869,
+          33.957,
+          30.333
+        ],
+        "peak_tracemalloc_mb": [
+          0.7943,
+          0.7188,
+          0.6882,
+          0.6882,
+          0.6882
+        ]
+      }
+    },
+    {
+      "name": "d1b_rich_ctx_50steps_small_update",
+      "notes": "50 steps reading/updating 'counter' with pre-frozen rich Context (nested dict + 500 Pydantic models + 50 keys); excludes compile.",
+      "warmup": 1,
+      "repeats": 7,
+      "units_per_run": 50,
+      "commits_per_run": 152,
+      "median_wall_ms": 17.525,
+      "p95_wall_ms": 19.818,
+      "median_cpu_ms": 17.524,
+      "throughput_units_per_sec": 2853.1,
+      "max_peak_tracemalloc_mb": 0.036,
+      "process_max_rss_mb_cumulative": 39.0,
+      "samples": {
+        "wall_ms": [
+          20.73,
+          17.568,
+          17.297,
+          17.525,
+          17.163,
+          17.494,
+          17.69
+        ],
+        "cpu_ms": [
+          20.719,
+          17.535,
+          17.196,
+          17.524,
+          17.162,
+          17.492,
+          17.688
+        ],
+        "peak_tracemalloc_mb": [
+          0.036,
+          0.0194,
+          0.0182,
+          0.0181,
+          0.0181,
+          0.0181,
+          0.0183
+        ]
+      }
+    },
+    {
+      "name": "d1c_rich_ctx_50steps_frozen_model_read",
+      "notes": "50 steps reading FrozenModel nested field from rich Context without thawing whole Context.",
+      "warmup": 1,
+      "repeats": 7,
+      "units_per_run": 50,
+      "commits_per_run": 152,
+      "median_wall_ms": 18.048,
+      "p95_wall_ms": 19.851,
+      "median_cpu_ms": 18.046,
+      "throughput_units_per_sec": 2770.4,
+      "max_peak_tracemalloc_mb": 0.0358,
+      "process_max_rss_mb_cumulative": 39.0,
+      "samples": {
+        "wall_ms": [
+          20.496,
+          18.221,
+          17.494,
+          18.048,
+          17.544,
+          17.461,
+          18.347
+        ],
+        "cpu_ms": [
+          20.483,
+          18.219,
+          17.493,
+          18.046,
+          17.543,
+          17.46,
+          18.345
+        ],
+        "peak_tracemalloc_mb": [
+          0.0358,
+          0.0191,
+          0.0179,
+          0.0179,
+          0.0179,
+          0.0179,
+          0.0178
+        ]
+      }
+    },
+    {
+      "name": "d2a_chain_1k_independent_p2",
+      "notes": "Excludes compile; trace_mode=off.",
+      "warmup": 1,
+      "repeats": 7,
+      "units_per_run": 1000,
+      "commits_per_run": 3002,
+      "median_wall_ms": 306.745,
+      "p95_wall_ms": 337.1,
+      "median_cpu_ms": 306.062,
+      "throughput_units_per_sec": 3260.0,
+      "max_peak_tracemalloc_mb": 0.0677,
+      "process_max_rss_mb_cumulative": 39.95,
+      "samples": {
+        "wall_ms": [
+          349.445,
+          301.591,
+          306.745,
+          302.399,
+          304.255,
+          307.399,
+          308.295
+        ],
+        "cpu_ms": [
+          349.022,
+          301.463,
+          306.062,
+          302.157,
+          303.921,
+          307.226,
+          308.258
+        ],
+        "peak_tracemalloc_mb": [
+          0.0677,
+          0.0481,
+          0.0481,
+          0.048,
+          0.048,
+          0.048,
+          0.048
+        ]
+      }
+    },
+    {
+      "name": "d2b_chain_1k_merged_p2_p6",
+      "notes": "Excludes compile; trace_mode=off.",
+      "warmup": 1,
+      "repeats": 7,
+      "units_per_run": 1000,
+      "commits_per_run": 2002,
+      "median_wall_ms": 254.463,
+      "p95_wall_ms": 283.244,
+      "median_cpu_ms": 254.157,
+      "throughput_units_per_sec": 3929.8,
+      "max_peak_tracemalloc_mb": 0.0675,
+      "process_max_rss_mb_cumulative": 39.95,
+      "samples": {
+        "wall_ms": [
+          291.263,
+          253.766,
+          264.532,
+          254.927,
+          254.155,
+          254.463,
+          253.191
+        ],
+        "cpu_ms": [
+          290.952,
+          253.754,
+          264.417,
+          254.565,
+          253.254,
+          254.157,
+          253.128
+        ],
+        "peak_tracemalloc_mb": [
+          0.0675,
+          0.0479,
+          0.0479,
+          0.0479,
+          0.0479,
+          0.0479,
+          0.0479
+        ]
+      }
+    },
+    {
+      "name": "d3_map_1000_dict_isolated_p32",
+      "notes": "1000 dict items with A01 canonical freeze + per-attempt isolated materialization.",
+      "warmup": 1,
+      "repeats": 5,
+      "units_per_run": 1000,
+      "commits_per_run": 2003,
+      "median_wall_ms": 205.282,
+      "p95_wall_ms": 229.034,
+      "median_cpu_ms": 205.269,
+      "throughput_units_per_sec": 4871.3,
+      "max_peak_tracemalloc_mb": 1.1008,
+      "process_max_rss_mb_cumulative": 40.7,
+      "samples": {
+        "wall_ms": [
+          234.85,
+          205.768,
+          205.282,
+          199.351,
+          199.842
+        ],
+        "cpu_ms": [
+          234.772,
+          205.613,
+          205.269,
+          199.269,
+          199.389
+        ],
+        "peak_tracemalloc_mb": [
+          1.1008,
+          1.0784,
+          1.0783,
+          1.0783,
+          1.0783
+        ]
+      }
+    },
+    {
+      "name": "d4_loop_1k_fixed_state",
+      "notes": "1000-round fixed-state loop; excludes compile.",
+      "warmup": 1,
+      "repeats": 5,
+      "units_per_run": 1000,
+      "commits_per_run": 3005,
+      "median_wall_ms": 342.167,
+      "p95_wall_ms": 387.161,
+      "median_cpu_ms": 341.907,
+      "throughput_units_per_sec": 2922.5,
+      "max_peak_tracemalloc_mb": 0.0329,
+      "process_max_rss_mb_cumulative": 40.7,
+      "samples": {
+        "wall_ms": [
+          397.491,
+          342.167,
+          341.334,
+          339.801,
+          345.841
+        ],
+        "cpu_ms": [
+          397.104,
+          341.907,
+          341.238,
+          339.515,
+          345.728
+        ],
+        "peak_tracemalloc_mb": [
+          0.0329,
+          0.0136,
+          0.0136,
+          0.0136,
+          0.0136
+        ]
+      }
+    }
+  ]
+}

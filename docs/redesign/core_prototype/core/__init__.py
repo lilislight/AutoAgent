@@ -45,7 +45,7 @@ from .state import (
     WorkflowDeadlockError,
     WorkflowError,
 )
-from .values import EMPTY_MAP, EMPTY_TUPLE, FrozenMap, FrozenTuple, freeze, thaw
+from .values import EMPTY_MAP, EMPTY_TUPLE, FrozenMap, FrozenModel, FrozenTuple, freeze, thaw
 
 __all__ = [
     "AggregationView",
@@ -71,6 +71,7 @@ __all__ = [
     "ExecutionInfo",
     "FencingGate",
     "FrozenMap",
+    "FrozenModel",
     "FrozenTuple",
     "InMemoryCommitStore",
     "Incoming",

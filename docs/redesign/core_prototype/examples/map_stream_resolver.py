@@ -103,10 +103,17 @@ async def run_example_b() -> dict[str, Any]:
         finally:
             closed_generators.append(f"v1:{item}")
 
+    b_gates: list[tuple[str, FencingGate]] = []
+    mid_exec_stale: list[tuple[bool, bool]] = []
+
     async def op_v2(item: str) -> AsyncIterator[str]:
         call_counts[f"v2:{item}"] = call_counts.get(f"v2:{item}", 0) + 1
         try:
             yield f"{item}:v2-chunk0|"
+            # Inject stale V1 late chunk & late result mid-execution while V2 is active
+            if item == "B" and b_gates:
+                v1_tok, v1_gate = b_gates[0]
+                mid_exec_stale.append((v1_gate.accept_chunk(v1_tok), v1_gate.accept_result(v1_tok)))
             await asyncio.sleep(0.005)
             yield "v2-ok"
         finally:
@@ -138,8 +145,6 @@ async def run_example_b() -> dict[str, Any]:
         edges=[],
     )
 
-    # Capture unit B's attempt-1 token & fencing gate to test stale late chunk / late result rejection
-    b_gates: list[tuple[str, FencingGate]] = []
 
     def _on_gate(unit_id: str, token: str, gate: FencingGate) -> None:
         if unit_id == "u1":  # item "B"
@@ -161,6 +166,7 @@ async def run_example_b() -> dict[str, Any]:
         "resolver": resolver,
         "stale_chunk_accepted": stale_chunk_accepted,
         "stale_result_accepted": stale_result_accepted,
+        "mid_exec_stale": mid_exec_stale,
     }
 
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import inspect
 from typing import Any, get_args, get_origin, get_type_hints
 
-from .contracts import ContractError, DynamicDurable, OperatorContract, ValueContract
+from .contracts import DynamicDurable, OperatorContract, ValueContract
 from .models import Edge, Map, Node, Operator, Ref, RetryPolicy, Stream, TimeoutPolicy, Workflow
 from .resolver import ExecutableRef
 
@@ -76,10 +76,34 @@ class WorkflowIR:
         return self.nodes[node_id]
 
 
+def _is_async_callable(fn: Any) -> bool:
+    if inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn):
+        return True
+    if callable(fn) and not inspect.isfunction(fn) and not inspect.ismethod(fn):
+        call_attr = getattr(fn, "__call__", None)
+        if inspect.iscoroutinefunction(call_attr) or inspect.isasyncgenfunction(call_attr):
+            return True
+    return False
+
+
+def _safe_type_hints(fn: Any, label: str) -> dict[str, Any]:
+    """Resolve type hints strictly: unresolvable annotations raise CompileError (never silent fallback)."""
+    raw_ann = getattr(fn, "__annotations__", None)
+    if not raw_ann:
+        return {}
+    try:
+        return get_type_hints(fn)
+    except Exception as exc:
+        raise CompileError(f"{label} has unresolvable type annotation: {exc}") from exc
+
+
 def parse_operator_contract(op: Operator, stream: Stream | None = None) -> OperatorContract:
-    """Parse an Operator's business input/output/stream signature once at compile time."""
-    if op.contract is not None:
-        return op.contract
+    """Parse and validate an Operator's real handler signature and contract.
+
+    Explicit `op.contract` never bypasses handler arity, parameter-kind, stream shape,
+    or typed signature compatibility checks. Missing annotations on plain functions/lambdas
+    default to DynamicDurable; unresolvable annotations always fail with CompileError.
+    """
     handler = op.handler
     if not callable(handler):
         raise CompileError(f"Operator {op.resolved_id!r} handler is not callable.")
@@ -90,16 +114,19 @@ def parse_operator_contract(op: Operator, stream: Stream | None = None) -> Opera
             f"Operator {op.resolved_id!r} accepts {len(params)} parameters; "
             "Core prototype Operators accept 0 or 1 business input parameter (use get_resource() for external resources)."
         )
-    try:
-        hints = get_type_hints(handler)
-    except Exception:
-        hints = {}
+
+    hints = _safe_type_hints(handler, f"Operator {op.resolved_id!r}")
     if len(params) == 0:
-        in_contract = None
+        in_contract: ValueContract | None = None
     else:
         p = params[0]
         if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             raise CompileError(f"Operator {op.resolved_id!r} cannot use *args/**kwargs.")
+        if p.kind == inspect.Parameter.KEYWORD_ONLY:
+            raise CompileError(
+                f"Operator {op.resolved_id!r} parameter {p.name!r} is keyword-only; "
+                "Core prototype invokes 1-argument Operators positionally."
+            )
         ann = hints.get(p.name, DynamicDurable)
         in_contract = ValueContract.from_annotation(ann)
 
@@ -110,26 +137,45 @@ def parse_operator_contract(op: Operator, stream: Stream | None = None) -> Opera
         origin is not None and getattr(origin, "__name__", "") in ("AsyncIterator", "AsyncGenerator", "Iterator", "Generator")
     )
 
-    if stream is not None or is_gen or is_iter_ann:
-        if stream is None:
-            raise CompileError(f"Streaming operator {op.resolved_id!r} requires Node.stream=Stream(reducer).")
+    if stream is not None:
+        if not (is_gen or is_iter_ann):
+            raise CompileError(
+                f"Streaming node with Operator {op.resolved_id!r} requires a generator/async-generator "
+                "or Iterator/AsyncIterator-annotated handler."
+            )
         chunk_ann = DynamicDurable
         if is_iter_ann:
             args = get_args(ret_ann)
             if args:
                 chunk_ann = args[0]
         chunk_contract = ValueContract.from_annotation(chunk_ann)
-        # Infer final output from reducer.finish return annotation if present
-        try:
-            r_hints = get_type_hints(stream.reducer.finish)
-            out_ann = r_hints.get("return", DynamicDurable)
-        except Exception:
-            out_ann = DynamicDurable
+        r_hints = _safe_type_hints(stream.reducer.finish, f"StreamReducer.finish on {op.resolved_id!r}")
+        out_ann = r_hints.get("return", DynamicDurable)
         out_contract = ValueContract.from_annotation(out_ann)
-        return OperatorContract(input=in_contract, output=out_contract, stream_chunk=chunk_contract)
+        inferred = OperatorContract(input=in_contract, output=out_contract, stream_chunk=chunk_contract)
+    else:
+        if is_gen or is_iter_ann:
+            raise CompileError(f"Streaming operator {op.resolved_id!r} requires Node.stream=Stream(reducer).")
+        out_contract = ValueContract.from_annotation(ret_ann)
+        inferred = OperatorContract(input=in_contract, output=out_contract, stream_chunk=None)
 
-    out_contract = ValueContract.from_annotation(ret_ann)
-    return OperatorContract(input=in_contract, output=out_contract, stream_chunk=None)
+    if op.contract is not None:
+        declared = op.contract
+        if (declared.input is None) != (inferred.input is None):
+            raise CompileError(
+                f"Operator {op.resolved_id!r} explicit contract input arity does not match handler signature."
+            )
+        if (declared.stream_chunk is None) != (stream is None):
+            raise CompileError(
+                f"Operator {op.resolved_id!r} explicit contract stream_chunk does not match Node.stream."
+            )
+        if not inferred.is_compatible_with(declared):
+            raise CompileError(
+                f"Operator {op.resolved_id!r} handler signature is incompatible with its explicit OperatorContract."
+            )
+        return declared
+
+    return inferred
 
 
 def _tarjan_sccs(nodes: list[str], adj: dict[str, list[str]]) -> list[list[str]]:
@@ -212,7 +258,7 @@ def _has_cycle(nodes: set[str], adj: dict[str, list[str]]) -> bool:
 
 
 def compile_workflow(workflow: Workflow) -> WorkflowIR:
-    """Validate topology, contracts, mapping omission rules, and structured single-entry loops."""
+    """Validate topology, contracts, mapping omission rules, pure hooks, and structured single-entry loops."""
     if not workflow.id or not workflow.id.strip():
         raise CompileError("Workflow id must be non-empty.")
     if not workflow.nodes:
@@ -234,7 +280,6 @@ def compile_workflow(workflow: Workflow) -> WorkflowIR:
 
     raw_edges: dict[str, Edge] = {}
     adj: dict[str, list[str]] = {nid: [] for nid in raw_nodes}
-    rev_adj: dict[str, list[str]] = {nid: [] for nid in raw_nodes}
     for e in workflow.edges:
         eid = e.resolved_id
         if eid in raw_edges:
@@ -243,11 +288,10 @@ def compile_workflow(workflow: Workflow) -> WorkflowIR:
             raise CompileError(f"Edge {eid!r} references unknown source {e.source!r}.")
         if e.target not in raw_nodes:
             raise CompileError(f"Edge {eid!r} references unknown target {e.target!r}.")
-        if e.condition is not None and inspect.iscoroutinefunction(e.condition):
+        if e.condition is not None and _is_async_callable(e.condition):
             raise CompileError(f"Edge {eid!r} condition must be a synchronous pure function.")
         raw_edges[eid] = e
         adj[e.source].append(e.target)
-        rev_adj[e.target].append(e.source)
 
     # Check reachability from entry
     reachable: set[str] = set()
@@ -271,10 +315,9 @@ def compile_workflow(workflow: Workflow) -> WorkflowIR:
 
     for comp in sccs:
         comp_set = set(comp)
-        is_cycle = len(comp) > 1 or any(comp[0] in adj[comp[0]] for _ in (0,))
+        is_cycle = len(comp) > 1 or comp[0] in adj[comp[0]]
         if not is_cycle:
             continue
-        # Find entry nodes of this SCC (either workflow entry or targets of edges from outside SCC)
         entries: set[str] = set()
         if entry in comp_set:
             entries.add(entry)
@@ -288,10 +331,8 @@ def compile_workflow(workflow: Workflow) -> WorkflowIR:
             )
         header = next(iter(entries))
         comp_backedges = {
-            e.resolved_id for e in raw_edges.values()
-            if e.source in comp_set and e.target == header
+            e.resolved_id for e in raw_edges.values() if e.source in comp_set and e.target == header
         }
-        # Verify removing backedges to header leaves the SCC strictly acyclic (rejects nested/crossing inner cycles)
         body_adj: dict[str, list[str]] = {n: [] for n in comp_set}
         for e in raw_edges.values():
             if e.source in comp_set and e.target in comp_set and e.resolved_id not in comp_backedges:
@@ -340,6 +381,12 @@ def compile_workflow(workflow: Workflow) -> WorkflowIR:
     # Compile nodes & contracts
     nodes_ir: dict[str, NodeIR] = {}
     for nid, n in raw_nodes.items():
+        if n.stream is not None:
+            for mname in ("initial", "add", "finish"):
+                m = getattr(n.stream.reducer, mname, None)
+                if m is None or not callable(m) or _is_async_callable(m):
+                    raise CompileError(f"Node {nid!r} StreamReducer.{mname} must be a synchronous pure method.")
+
         if isinstance(n.executable, ExecutableRef):
             exe: Operator | ExecutableRef = n.executable
             contract = n.executable.expected_contract
@@ -351,12 +398,25 @@ def compile_workflow(workflow: Workflow) -> WorkflowIR:
             op = n.executable if isinstance(n.executable, Operator) else Operator(n.executable)
             exe = op
             contract = parse_operator_contract(op, n.stream)
+            if n.stream is not None and n.timeout is not None and inspect.isgeneratorfunction(op.handler):
+                raise CompileError(
+                    f"Node {nid!r}: synchronous generator streaming with TimeoutPolicy cannot be safely "
+                    "closed mid-execution in Python; use an async generator instead."
+                )
 
-        if n.input_mapping is not None and callable(n.input_mapping) and inspect.iscoroutinefunction(n.input_mapping):
+        if n.input_mapping is not None and callable(n.input_mapping) and _is_async_callable(n.input_mapping):
             raise CompileError(f"Node {nid!r} input_mapping must be synchronous and pure.")
-        if n.output_binding is not None and callable(n.output_binding) and inspect.iscoroutinefunction(n.output_binding):
-            raise CompileError(f"Node {nid!r} output_binding must be synchronous and pure.")
-        if n.map is not None and n.map.aggregate is not None and inspect.iscoroutinefunction(n.map.aggregate):
+        if n.output_binding is not None:
+            if callable(n.output_binding):
+                if _is_async_callable(n.output_binding):
+                    raise CompileError(f"Node {nid!r} output_binding must be synchronous and pure.")
+            elif isinstance(n.output_binding, dict):
+                _validate_output_binding(n.output_binding, nid)
+            else:
+                raise CompileError(
+                    f"Node {nid!r} output_binding must be a dict template, synchronous callable, or None."
+                )
+        if n.map is not None and n.map.aggregate is not None and _is_async_callable(n.map.aggregate):
             raise CompileError(f"Node {nid!r} map.aggregate must be synchronous and pure.")
 
         unit_in = contract.input
@@ -364,13 +424,10 @@ def compile_workflow(workflow: Workflow) -> WorkflowIR:
         if n.map is not None:
             if unit_in is None:
                 raise CompileError(f"Map node {nid!r} requires an Operator accepting 1 unit input.")
-            selected_in = ValueContract.list_of(unit_in)
+            selected_in: ValueContract | None = ValueContract.list_of(unit_in)
             if n.map.aggregate is not None:
-                try:
-                    agg_hints = get_type_hints(n.map.aggregate)
-                    agg_ann = agg_hints.get("return", DynamicDurable)
-                except Exception:
-                    agg_ann = DynamicDurable
+                agg_hints = _safe_type_hints(n.map.aggregate, f"Node {nid!r} map.aggregate")
+                agg_ann = agg_hints.get("return", DynamicDurable)
                 node_out = ValueContract.from_annotation(agg_ann)
             else:
                 node_out = ValueContract.list_of(unit_out)
@@ -394,8 +451,19 @@ def compile_workflow(workflow: Workflow) -> WorkflowIR:
                     f"Node {nid!r} has multiple incoming paths or entry+loop mix and requires explicit input_mapping."
                 )
 
-        # Validate explicit Incoming["edge_id"] references exist
-        _validate_refs(compiled_mapping, nid, {e.id for e in inc_edges})
+        # Validate declarative input_mapping refs/domains & typed callable return annotation
+        if compiled_mapping is not None:
+            if callable(compiled_mapping):
+                m_hints = _safe_type_hints(compiled_mapping, f"Node {nid!r} input_mapping")
+                if "return" in m_hints and selected_in is not None:
+                    ret_contract = ValueContract.from_annotation(m_hints["return"])
+                    if not ret_contract.is_compatible_with(selected_in):
+                        raise CompileError(
+                            f"Node {nid!r} input_mapping returns {ret_contract.name}, "
+                            f"which is incompatible with expected {selected_in.name}."
+                        )
+            else:
+                _validate_input_mapping_refs(compiled_mapping, nid, {e.id for e in inc_edges})
 
         nodes_ir[nid] = NodeIR(
             id=nid,
@@ -459,8 +527,10 @@ def compile_workflow(workflow: Workflow) -> WorkflowIR:
     )
 
 
-def _validate_refs(mapping: Any, node_id: str, valid_edge_ids: set[str]) -> None:
+def _validate_input_mapping_refs(mapping: Any, node_id: str, valid_edge_ids: set[str]) -> None:
     if isinstance(mapping, Ref):
+        if mapping.root == "result":
+            raise CompileError(f"Node {node_id!r} input_mapping cannot reference Result.")
         if mapping.root == "incoming" and mapping.path and mapping.path[0] != "all":
             edge_key = mapping.path[0]
             if edge_key not in valid_edge_ids:
@@ -469,8 +539,29 @@ def _validate_refs(mapping: Any, node_id: str, valid_edge_ids: set[str]) -> None
                     f"valid incoming edges: {sorted(valid_edge_ids)}."
                 )
     elif isinstance(mapping, dict):
-        for v in mapping.values():
-            _validate_refs(v, node_id, valid_edge_ids)
+        for k, v in mapping.items():
+            if not isinstance(k, str):
+                raise CompileError(f"Node {node_id!r} input_mapping dict keys must be str, got {type(k).__name__}.")
+            _validate_input_mapping_refs(v, node_id, valid_edge_ids)
     elif isinstance(mapping, (list, tuple)):
         for v in mapping:
-            _validate_refs(v, node_id, valid_edge_ids)
+            _validate_input_mapping_refs(v, node_id, valid_edge_ids)
+
+
+def _validate_output_binding(binding: dict[Any, Any], node_id: str) -> None:
+    for k, v in binding.items():
+        if not isinstance(k, str):
+            raise CompileError(f"Node {node_id!r} output_binding keys must be str, got {type(k).__name__}.")
+        _validate_output_refs(v, node_id)
+
+
+def _validate_output_refs(val: Any, node_id: str) -> None:
+    if isinstance(val, Ref):
+        if val.root == "incoming":
+            raise CompileError(f"Node {node_id!r} output_binding cannot reference Incoming.")
+    elif isinstance(val, dict):
+        for v in val.values():
+            _validate_output_refs(v, node_id)
+    elif isinstance(val, (list, tuple)):
+        for v in val:
+            _validate_output_refs(v, node_id)

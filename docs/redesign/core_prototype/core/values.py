@@ -1,29 +1,32 @@
-"""Immutable value wrappers for O(1) internal sharing without deep copies."""
+"""Immutable canonical value wrappers for O(1) internal sharing without deep copies."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 import math
+from types import MappingProxyType
 from typing import Any
 
 from pydantic import BaseModel
 
 
 class FrozenMap(Mapping[str, Any]):
-    """Read-only mapping owning a private dict backing (no extra proxy layer)."""
+    """Read-only mapping backed by MappingProxyType over owned canonical values."""
 
-    __slots__ = ("_data",)
+    __slots__ = ("_raw", "_data")
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        if hasattr(self, "_data"):
+        if hasattr(self, "_raw"):
             raise AttributeError("FrozenMap is immutable.")
         owned = {k: freeze(v) for k, v in data.items()}
-        object.__setattr__(self, "_data", owned)
+        object.__setattr__(self, "_raw", owned)
+        object.__setattr__(self, "_data", MappingProxyType(owned))
 
     @classmethod
     def _wrap_owned(cls, data: dict[str, Any]) -> "FrozenMap":
         obj = object.__new__(cls)
-        object.__setattr__(obj, "_data", data)
+        object.__setattr__(obj, "_raw", data)
+        object.__setattr__(obj, "_data", MappingProxyType(data))
         return obj
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -33,22 +36,22 @@ class FrozenMap(Mapping[str, Any]):
         raise AttributeError("FrozenMap is immutable.")
 
     def __getitem__(self, key: str) -> Any:
-        return self._data[key]
+        return self._raw[key]
 
     def __iter__(self):
-        return iter(self._data)
+        return iter(self._raw)
 
     def __len__(self) -> int:
-        return len(self._data)
+        return len(self._raw)
 
     def __repr__(self) -> str:
-        return f"FrozenMap({self._data!r})"
+        return f"FrozenMap({self._raw!r})"
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, FrozenMap):
-            return self._data == other._data
+            return self._raw == other._raw
         if isinstance(other, Mapping):
-            return self._data == dict(other)
+            return self._raw == dict(other)
         return NotImplemented
 
     def __copy__(self) -> "FrozenMap":
@@ -67,7 +70,7 @@ class FrozenMap(Mapping[str, Any]):
         """Shallow-copy only the top-level dict; unchanged values are shared O(1)."""
         if not updates and not deletes:
             return self
-        new_data = dict(self._data)
+        new_data = dict(self._raw)
         for key in deletes:
             new_data.pop(key, None)
         if freeze_values:
@@ -79,7 +82,7 @@ class FrozenMap(Mapping[str, Any]):
 
 
 class FrozenTuple(tuple):
-    """Immutable sequence owning frozen elements."""
+    """Immutable sequence owning deeply frozen canonical elements."""
 
     __slots__ = ()
 
@@ -97,25 +100,73 @@ class FrozenTuple(tuple):
         return self
 
 
+class FrozenModel:
+    """Deeply read-only canonical snapshot of a Pydantic BaseModel.
+
+    Supports attribute access and model_dump() for pure hooks while preventing
+    mutation of both top-level fields and nested list/dict/model values.
+    """
+
+    __slots__ = ("_model_cls", "_fields")
+
+    def __init__(self, model_cls: type[BaseModel], fields: FrozenMap) -> None:
+        object.__setattr__(self, "_model_cls", model_cls)
+        object.__setattr__(self, "_fields", fields)
+
+    def __getattr__(self, name: str) -> Any:
+        fields: FrozenMap = object.__getattribute__(self, "_fields")
+        if name in fields:
+            return fields[name]
+        raise AttributeError(f"{object.__getattribute__(self, '_model_cls').__name__!r} has no field {name!r}.")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("FrozenModel is deeply immutable.")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("FrozenModel is deeply immutable.")
+
+    def model_dump(self) -> dict[str, Any]:
+        return thaw(object.__getattribute__(self, "_fields"))
+
+    def __eq__(self, other: object) -> bool:
+        cls = object.__getattribute__(self, "_model_cls")
+        fields = object.__getattribute__(self, "_fields")
+        if isinstance(other, FrozenModel):
+            return cls is object.__getattribute__(other, "_model_cls") and fields == object.__getattribute__(other, "_fields")
+        if isinstance(other, cls):
+            return self.model_dump() == other.model_dump()
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        cls = object.__getattribute__(self, "_model_cls")
+        fields = object.__getattribute__(self, "_fields")
+        return f"FrozenModel({cls.__name__}, {fields._raw!r})"
+
+    def __copy__(self) -> "FrozenModel":
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "FrozenModel":
+        return self
+
+
 EMPTY_MAP = FrozenMap._wrap_owned({})
 EMPTY_TUPLE = FrozenTuple._wrap_owned(())
 
 
 def freeze(value: Any) -> Any:
-    """Freeze external mutable containers once; already-owned values pass O(1)."""
+    """Deeply freeze external values into canonical read-only containers; already-frozen values pass O(1)."""
     t = type(value)
-    if t is FrozenMap or t is FrozenTuple or value is None or t in (bool, int, str, bytes):
+    if t is FrozenMap or t is FrozenTuple or t is FrozenModel or value is None or t in (bool, int, str, bytes):
         return value
     if t is float:
         if not math.isfinite(value):
             raise TypeError("Non-finite float is not durable.")
         return value
     if isinstance(value, BaseModel):
-        if getattr(value, "model_config", {}).get("frozen"):
-            return value
-        return value.model_copy(deep=True)
+        data = {name: freeze(getattr(value, name)) for name in type(value).model_fields}
+        return FrozenModel(type(value), FrozenMap._wrap_owned(data))
     if isinstance(value, Mapping):
-        data: dict[str, Any] = {}
+        data = {}
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(f"Durable mapping keys must be str, got {type(k).__name__}.")
@@ -129,16 +180,22 @@ def freeze(value: Any) -> Any:
 
 
 def thaw(value: Any) -> Any:
-    """Convert frozen containers back to mutable Python dicts/lists at boundaries."""
+    """Materialize canonical read-only containers into fresh mutable Python/Pydantic objects."""
     t = type(value)
     if t is FrozenMap:
-        return {k: thaw(v) for k, v in value._data.items()}
+        return {k: thaw(v) for k, v in value._raw.items()}
     if t is FrozenTuple:
         return [thaw(item) for item in value]
+    if t is FrozenModel:
+        cls = object.__getattribute__(value, "_model_cls")
+        fields = object.__getattribute__(value, "_fields")
+        return cls.model_validate({k: thaw(v) for k, v in fields._raw.items()})
     if isinstance(value, BaseModel):
         return value.model_copy(deep=True)
     if isinstance(value, Mapping):
         return {k: thaw(v) for k, v in value.items()}
     if isinstance(value, list):
         return [thaw(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(thaw(item) for item in value)
     return value

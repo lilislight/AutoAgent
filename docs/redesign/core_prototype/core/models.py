@@ -138,6 +138,8 @@ class Map:
     def __post_init__(self) -> None:
         if type(self.max_parallelism) is not int or self.max_parallelism < 1:
             raise ValueError("Map max_parallelism must be a positive integer.")
+        if self.fail_fast is not True:
+            raise ValueError("Prototype 01.1 Map only supports fail_fast=True (cancel/stop on terminal unit failure).")
 
 
 @dataclass(frozen=True, slots=True)

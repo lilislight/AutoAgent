@@ -1,4 +1,4 @@
-"""Minimal single-process in-memory Graph Runtime for Core Prototype 01."""
+"""Minimal single-process in-memory Graph Runtime for Core Prototype 01.1."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import time
 from typing import Any, Literal as TypingLiteral
 import uuid
 
-from .compiler import EdgeIR, LoopIR, NodeIR, WorkflowIR, compile_workflow, parse_operator_contract
+from .compiler import CompileError, EdgeIR, LoopIR, NodeIR, WorkflowIR, compile_workflow, parse_operator_contract
 from .models import (
     AggregationView,
     ConditionView,
@@ -25,7 +25,7 @@ from .models import (
     Workflow,
 )
 from .resolver import AttemptOutcome, AttemptSummary, ExecutableRef, ExecutableResolver, ResolveInfo
-from .resources import ExecutionInfo, operator_scope, pure_stage_scope
+from .resources import ExecutionInfo, activate_attempt_scope, create_attempt_scope, pure_stage_scope
 from .state import (
     CommitFailedError,
     CommitKind,
@@ -48,6 +48,10 @@ from .values import EMPTY_MAP, FrozenMap, freeze, thaw
 TraceMode = TypingLiteral["full", "commits_only", "off"]
 
 
+class _RuntimeDeadlineExceeded(Exception):
+    """Internal sentinel separating Runtime timeout enforcement from business TimeoutError."""
+
+
 @dataclass(frozen=True, slots=True)
 class RunResult:
     """Outcome returned by Runtime.run()."""
@@ -66,31 +70,41 @@ class RunResult:
 class _UnitExecCtx:
     unit_id: str
     unit_index: int
-    unit_input: Any
+    unit_input: Any  # Deeply frozen canonical value (A01)
     attempt_no: int = 0
-    active_token: str = ""
+    active_token: str = ""  # Empty until P1 ACK; revoked immediately on failure/timeout/cancel (A04)
     settled: bool = False
     history: list[AttemptSummary] = field(default_factory=list)
 
 
 class FencingGate:
-    """Per-unit fencing controller exposed for testing stale attempt_token delivery."""
+    """Per-unit fencing controller: only active after P1 ACK and revoked immediately on exit/timeout."""
 
     def __init__(self, unit_ctx: _UnitExecCtx, on_reject: Callable[[str, str], None]) -> None:
         self._ctx = unit_ctx
         self._on_reject = on_reject
 
     def accept_chunk(self, attempt_token: str) -> bool:
-        if self._ctx.settled or attempt_token != self._ctx.active_token:
+        if not attempt_token or self._ctx.settled or attempt_token != self._ctx.active_token:
             self._on_reject("stale_chunk", attempt_token)
             return False
         return True
 
     def accept_result(self, attempt_token: str) -> bool:
-        if self._ctx.settled or attempt_token != self._ctx.active_token:
+        if not attempt_token or self._ctx.settled or attempt_token != self._ctx.active_token:
             self._on_reject("stale_result", attempt_token)
             return False
         return True
+
+
+def _reject_awaitable(val: Any, label: str) -> Any:
+    """Guard against a pure hook accidentally returning a coroutine/awaitable."""
+    if inspect.isawaitable(val):
+        close = getattr(val, "close", None)
+        if callable(close):
+            close()
+        raise MappingError(f"{label} must be synchronous and pure, but returned an awaitable.")
+    return val
 
 
 def _traverse_path(value: Any, path: tuple[str, ...], root_label: str) -> Any:
@@ -238,19 +252,15 @@ class _InvocationRunner:
         self._occ_seq = 0
         self._token_seq = 0
 
-        # Scheduler state: scope -> {edge_id: ("selected", payload) | ("not_selected", None)}
+        # Scheduler state (B01: retained in runner until RuntimeState/SchedulerState is designed)
         self._edge_decisions: dict[str, dict[str, tuple[str, Any]]] = {"": {}}
-        # scope -> set of node_ids already started or skipped in that scope
         self._node_handled: dict[str, set[str]] = {"": set()}
-        # loop_id -> current iteration counter (1-based once started)
         self._loop_iter: dict[str, int] = {}
-        # active loop_id -> active scope key
         self._active_loop_scopes: dict[str, str] = {}
-        # Track completed exit outputs
         self._exit_outputs: list[tuple[str, Any]] = []
-        # Ready queue of (scope, node_id, incoming_payloads)
         self._ready_queue: deque[tuple[str, str, dict[str, Any]]] = deque()
         self._running_tasks: set[asyncio.Task[None]] = set()
+        self._observe_tasks: set[asyncio.Task[None]] = set()
         self._fatal_error: BaseException | None = None
         self._done_event = asyncio.Event()
 
@@ -342,7 +352,6 @@ class _InvocationRunner:
 
     def _check_node_ready(self, scope: str, node_id: str) -> None:
         nir = self.ir.nodes[node_id]
-        # Loop header triggered from outside scope ""
         if nir.is_loop_header and scope == "":
             handled = self._node_handled.setdefault("", set())
             if node_id in handled:
@@ -365,7 +374,6 @@ class _InvocationRunner:
                     self._check_node_ready("", exit_edge.target)
             return
 
-        # Loop header triggered by backedges inside current loop scope
         if nir.is_loop_header and nir.loop_id is not None and scope.startswith(f"{nir.loop_id}#"):
             loop_ir = self.ir.loops[nir.loop_id]
             backedges = [self.ir.edges[eid] for eid in loop_ir.backedges]
@@ -390,7 +398,6 @@ class _InvocationRunner:
                         self._check_node_ready("", exit_edge.target)
             return
 
-        # Normal node (outside loop in scope "" or non-header inside loop scope)
         handled = self._node_handled.setdefault(scope, set())
         if node_id in handled:
             return
@@ -430,6 +437,7 @@ class _InvocationRunner:
             raise ResolverError(
                 f"Node {nir.id!r} uses ExecutableRef {ref.ref_id!r}, but no ExecutableResolver was provided."
             )
+        # ResolveInfo.unit_input is deeply frozen canonical data (A01)
         info = ResolveInfo(
             invocation_id=self.invocation_id,
             node_id=nir.id,
@@ -440,16 +448,32 @@ class _InvocationRunner:
             unit_input=uctx.unit_input,
             previous_attempts=tuple(uctx.history),
         )
+        resolve_fn = self.resolver.resolve
+        is_async_resolve = inspect.iscoroutinefunction(resolve_fn)
         last_exc: Exception | None = None
         for _ in range(max(1, ref.max_resolve_retries)):
             try:
-                res = self.resolver.resolve(ref, info)
-                if inspect.isawaitable(res):
-                    resolved = await asyncio.wait_for(res, timeout=ref.resolver_timeout_seconds)
+                if is_async_resolve:
+                    resolved = await asyncio.wait_for(resolve_fn(ref, info), timeout=ref.resolver_timeout_seconds)
                 else:
-                    resolved = res
+                    # Enforce real timeout on blocking synchronous resolvers via thread offload (A03)
+                    resolved = await asyncio.wait_for(
+                        asyncio.to_thread(resolve_fn, ref, info),
+                        timeout=ref.resolver_timeout_seconds,
+                    )
+                    if inspect.isawaitable(resolved):
+                        resolved = await asyncio.wait_for(resolved, timeout=ref.resolver_timeout_seconds)
                 op = resolved if isinstance(resolved, Operator) else Operator(resolved)
-                op_contract = parse_operator_contract(op, nir.stream)
+                try:
+                    op_contract = parse_operator_contract(op, nir.stream)
+                except CompileError as exc:
+                    raise ResolverError(
+                        f"Resolved operator {op.resolved_id!r} failed signature/contract validation: {exc}"
+                    ) from exc
+                if nir.stream is not None and nir.timeout is not None and inspect.isgeneratorfunction(op.handler):
+                    raise ResolverError(
+                        f"Resolved operator {op.resolved_id!r} is a sync generator, unsupported with TimeoutPolicy."
+                    )
                 if not op_contract.is_compatible_with(ref.expected_contract):
                     raise ResolverError(
                         f"Resolved operator {op.resolved_id!r} (v{op.version}) violates expected contract for {ref.ref_id!r}."
@@ -466,15 +490,27 @@ class _InvocationRunner:
         assert last_exc is not None
         raise last_exc
 
-    async def _notify_resolver_observe(self, outcome: AttemptOutcome) -> None:
-        if self.resolver is None:
+    def _schedule_resolver_observe(self, nir: NodeIR, outcome: AttemptOutcome) -> None:
+        """Non-blocking, bounded side-channel feedback strictly AFTER P2/P5 commit (A03)."""
+        if self.resolver is None or not isinstance(nir.executable, ExecutableRef):
             return
-        try:
-            res = self.resolver.observe(outcome)
-            if inspect.isawaitable(res):
-                await res
-        except Exception:
-            pass
+        timeout_sec = nir.executable.resolver_timeout_seconds
+        observe_fn = self.resolver.observe
+
+        async def _run_observe() -> None:
+            try:
+                if inspect.iscoroutinefunction(observe_fn):
+                    await asyncio.wait_for(observe_fn(outcome), timeout=timeout_sec)
+                else:
+                    res = await asyncio.wait_for(asyncio.to_thread(observe_fn, outcome), timeout=timeout_sec)
+                    if inspect.isawaitable(res):
+                        await asyncio.wait_for(res, timeout=timeout_sec)
+            except Exception:
+                pass
+
+        task = asyncio.create_task(_run_observe())
+        self._observe_tasks.add(task)
+        task.add_done_callback(self._observe_tasks.discard)
 
     async def _run_single_attempt(
         self,
@@ -499,30 +535,58 @@ class _InvocationRunner:
         )
         timeout_sec = nir.timeout.seconds if nir.timeout is not None else None
         has_input = nir.unit_input_contract is not None
+        # Materialize a fresh isolated business input per attempt from frozen canonical input (A01)
         call_arg = nir.unit_input_contract.validate(uctx.unit_input) if has_input else None
 
         if nir.stream is not None:
-            return await self._run_stream_attempt(nir, op, exec_info, has_input, call_arg, timeout_sec, gate, emitted_box)
+            return await self._run_stream_attempt(
+                nir, op, exec_info, has_input, call_arg, timeout_sec, gate, emitted_box
+            )
 
         handler = op.handler
-        if inspect.iscoroutinefunction(handler):
-            with operator_scope(self.resources, exec_info):
-                coro = handler(call_arg) if has_input else handler()
-                if timeout_sec is not None:
-                    out = await asyncio.wait_for(coro, timeout=timeout_sec)
-                else:
-                    out = await coro
-            return out
+        scope = create_attempt_scope(self.resources, exec_info)
 
+        if inspect.iscoroutinefunction(handler):
+            async def _coro_entry() -> Any:
+                with activate_attempt_scope(scope):
+                    return await (handler(call_arg) if has_input else handler())
+
+            task = asyncio.create_task(_coro_entry())
+            try:
+                if timeout_sec is not None:
+                    done, _ = await asyncio.wait({task}, timeout=timeout_sec)
+                    if task not in done:
+                        # Immediately revoke gate and attempt scope before cancelling (A04, A05)
+                        uctx.active_token = ""
+                        scope.revoke()
+                        task.cancel()
+                        # Give misbehaving coroutines a brief grace window to unwind without blocking forever
+                        await asyncio.wait({task}, timeout=0.05)
+                        raise _RuntimeDeadlineExceeded()
+                    return task.result()
+                return await task
+            finally:
+                scope.revoke()
+                if not task.done():
+                    task.cancel()
+
+        # Synchronous handler
         def _invoke_sync() -> Any:
-            with operator_scope(self.resources, exec_info):
+            with activate_attempt_scope(scope):
                 return handler(call_arg) if has_input else handler()
 
-        if timeout_sec is not None:
-            ctx = copy_context()
-            out = await asyncio.wait_for(asyncio.to_thread(ctx.run, _invoke_sync), timeout=timeout_sec)
-            return out
-        return _invoke_sync()
+        try:
+            if timeout_sec is not None:
+                ctx = copy_context()
+                try:
+                    return await asyncio.wait_for(asyncio.to_thread(ctx.run, _invoke_sync), timeout=timeout_sec)
+                except asyncio.TimeoutError:
+                    uctx.active_token = ""
+                    scope.revoke()
+                    raise _RuntimeDeadlineExceeded() from None
+            return _invoke_sync()
+        finally:
+            scope.revoke()
 
     async def _run_stream_attempt(
         self,
@@ -538,18 +602,20 @@ class _InvocationRunner:
         assert nir.stream is not None
         reducer = nir.stream.reducer
         with pure_stage_scope():
-            acc = reducer.initial()
+            acc = _reject_awaitable(reducer.initial(), f"StreamReducer.initial on {nir.id!r}")
         chunk_seq = 0
         deadline = (time.monotonic() + timeout_sec) if timeout_sec is not None else None
         chunk_contract = nir.contract.stream_chunk
+        scope = create_attempt_scope(self.resources, exec_info)
 
         def _process_chunk(chunk: Any) -> None:
             nonlocal acc, chunk_seq
             if not gate.accept_chunk(exec_info.attempt_token):
                 return
-            val = chunk_contract.validate(chunk) if chunk_contract is not None else chunk
+            val = chunk_contract.validate(chunk) if chunk_contract is not None else thaw(freeze(chunk))
+            frozen_chunk = freeze(val)
             with pure_stage_scope():
-                acc = reducer.add(acc, val)
+                acc = _reject_awaitable(reducer.add(acc, val), f"StreamReducer.add on {nir.id!r}")
             seq = chunk_seq
             chunk_seq += 1
             emitted_box[0] = True
@@ -565,7 +631,7 @@ class _InvocationRunner:
                     operator_id=op.resolved_id,
                     operator_version=op.version,
                     chunk_seq=seq,
-                    payload=val,
+                    payload=frozen_chunk,
                 )
                 if self.trace_mode == "full":
                     self._emit_trace(ev)
@@ -574,58 +640,62 @@ class _InvocationRunner:
 
         handler = op.handler
         if inspect.isasyncgenfunction(handler):
-            with operator_scope(self.resources, exec_info):
+            with activate_attempt_scope(scope):
                 agen: AsyncIterator[Any] = handler(call_arg) if has_input else handler()
             try:
                 while True:
-                    with operator_scope(self.resources, exec_info):
-                        nxt = agen.__anext__()
-                        if deadline is not None:
-                            rem = deadline - time.monotonic()
-                            if rem <= 0:
-                                raise asyncio.TimeoutError()
-                            chunk = await asyncio.wait_for(nxt, timeout=rem)
-                        else:
-                            chunk = await nxt
+                    async def _next_step() -> Any:
+                        with activate_attempt_scope(scope):
+                            return await agen.__anext__()
+
+                    step_task = asyncio.create_task(_next_step())
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            step_task.cancel()
+                            raise _RuntimeDeadlineExceeded()
+                        done, _ = await asyncio.wait({step_task}, timeout=rem)
+                        if step_task not in done:
+                            step_task.cancel()
+                            await asyncio.wait({step_task}, timeout=0.05)
+                            raise _RuntimeDeadlineExceeded()
+                        chunk = step_task.result()
+                    else:
+                        chunk = await step_task
                     _process_chunk(chunk)
             except StopAsyncIteration:
                 pass
             finally:
+                # Run async generator cleanup inside attempt scope, then revoke immediately (A05)
                 aclose = getattr(agen, "aclose", None)
                 if aclose is not None:
                     try:
-                        await aclose()
+                        with activate_attempt_scope(scope):
+                            await asyncio.wait_for(aclose(), timeout=0.2)
                     except Exception:
                         pass
+                scope.revoke()
         else:
-            with operator_scope(self.resources, exec_info):
+            # Synchronous generator (compile/resolve rejects sync generator + timeout)
+            with activate_attempt_scope(scope):
                 gen: Iterator[Any] = handler(call_arg) if has_input else handler()
-            _sentinel = object()
-
-            def _next_sync() -> Any:
-                with operator_scope(self.resources, exec_info):
-                    return next(gen, _sentinel)
-
             try:
                 while True:
-                    if deadline is not None:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            raise asyncio.TimeoutError()
-                        ctx = copy_context()
-                        chunk = await asyncio.wait_for(asyncio.to_thread(ctx.run, _next_sync), timeout=rem)
-                    else:
-                        chunk = _next_sync()
-                    if chunk is _sentinel:
-                        break
+                    with activate_attempt_scope(scope):
+                        try:
+                            chunk = next(gen)
+                        except StopIteration:
+                            break
                     _process_chunk(chunk)
             finally:
                 close_fn = getattr(gen, "close", None)
                 if close_fn is not None:
                     try:
-                        close_fn()
+                        with activate_attempt_scope(scope):
+                            close_fn()
                     except Exception:
                         pass
+                scope.revoke()
 
         meta = StreamMeta(
             invocation_id=self.invocation_id,
@@ -638,7 +708,7 @@ class _InvocationRunner:
             chunk_count=chunk_seq,
         )
         with pure_stage_scope():
-            final_out = reducer.finish(acc, meta)
+            final_out = _reject_awaitable(reducer.finish(acc, meta), f"StreamReducer.finish on {nir.id!r}")
         return final_out
 
     async def _execute_unit_attempt(
@@ -653,7 +723,8 @@ class _InvocationRunner:
         op = await self._resolve_operator(nir, uctx, occurrence_id)
         self._token_seq += 1
         attempt_token = f"t{self._token_seq}"
-        uctx.active_token = attempt_token
+        # Gate stays unauthorized until P1 ACK (A04)
+        uctx.active_token = ""
 
         def _on_reject(reason: str, stale_token: str) -> None:
             if self.trace_mode == "full":
@@ -675,7 +746,7 @@ class _InvocationRunner:
         if self.on_fencing_gate is not None:
             self.on_fencing_gate(uctx.unit_id, attempt_token, gate)
 
-        # Commit P1 (authorize execution)
+        # Commit P1 (authorize execution) — if P1 fails, gate is never authorized
         unit_state_p1 = UnitState(
             unit_id=uctx.unit_id,
             unit_index=uctx.unit_index,
@@ -697,8 +768,14 @@ class _InvocationRunner:
                     units=FrozenMap._wrap_owned({uctx.unit_id: unit_state_p1}),
                 )
             else:
-                occ_next = replace(occ_cur, units=occ_cur.units.with_updates({uctx.unit_id: unit_state_p1}, freeze_values=False))
-            return replace(st, active_occurrences=st.active_occurrences.with_updates({occurrence_id: occ_next}, freeze_values=False))
+                occ_next = replace(
+                    occ_cur,
+                    units=occ_cur.units.with_updates({uctx.unit_id: unit_state_p1}, freeze_values=False),
+                )
+            return replace(
+                st,
+                active_occurrences=st.active_occurrences.with_updates({occurrence_id: occ_next}, freeze_values=False),
+            )
 
         await self._commit_transition(
             "P1",
@@ -710,6 +787,9 @@ class _InvocationRunner:
             operator_id=op.resolved_id,
             operator_version=op.version,
         )
+
+        # Authorize fencing gate ONLY AFTER P1 ACK (A04)
+        uctx.active_token = attempt_token
 
         if self.trace_mode == "full":
             self._emit_trace(
@@ -728,87 +808,37 @@ class _InvocationRunner:
 
         t0 = time.perf_counter()
         emitted_box = [False]
+
+        # Phase 1: Business execution ONLY (CommitFailedError is NEVER caught here — A04)
         try:
             raw_out = await self._run_single_attempt(nir, op, uctx, occurrence_id, attempt_token, gate, emitted_box)
             validated = nir.unit_output_contract.validate(raw_out)
             frozen_out = freeze(validated)
             if not gate.accept_result(attempt_token):
                 raise WorkflowError(f"Stale attempt {attempt_token} rejected by fencing.")
-            uctx.settled = True
-            dur_ms = (time.perf_counter() - t0) * 1000.0
-            if self.trace_mode == "full":
-                self._emit_trace(
-                    TraceEvent(
-                        invocation_id=self.invocation_id,
-                        kind="attempt_completed",
-                        node_id=nir.id,
-                        occurrence_id=occurrence_id,
-                        unit_id=uctx.unit_id,
-                        attempt_no=uctx.attempt_no,
-                        attempt_token=attempt_token,
-                        operator_id=op.resolved_id,
-                        operator_version=op.version,
-                        duration_ms=dur_ms,
-                    )
-                )
-            await self._notify_resolver_observe(
-                AttemptOutcome(
-                    invocation_id=self.invocation_id,
-                    node_id=nir.id,
-                    occurrence_id=occurrence_id,
-                    unit_id=uctx.unit_id,
-                    attempt_no=uctx.attempt_no,
-                    operator_id=op.resolved_id,
-                    operator_version=op.version,
-                    outcome="completed",
-                    duration_ms=dur_ms,
-                    stream_emitted=emitted_box[0],
-                )
-            )
-            if not nir.merge_p2_p6:
-                unit_done = replace(unit_state_p1, status="completed", result=frozen_out)
-
-                def _t_p2(st: RuntimeState) -> RuntimeState:
-                    occ_cur2 = st.active_occurrences[occurrence_id]
-                    occ_done = replace(occ_cur2, units=occ_cur2.units.with_updates({uctx.unit_id: unit_done}, freeze_values=False))
-                    return replace(
-                        st,
-                        active_occurrences=st.active_occurrences.with_updates({occurrence_id: occ_done}, freeze_values=False),
-                    )
-
-                await self._commit_transition(
-                    "P2",
-                    _t_p2,
-                    node_id=nir.id,
-                    occurrence_id=occurrence_id,
-                    unit_id=uctx.unit_id,
-                    attempt_no=uctx.attempt_no,
-                    operator_id=op.resolved_id,
-                    operator_version=op.version,
-                )
-            return "completed", frozen_out
-
         except asyncio.CancelledError:
+            uctx.active_token = ""
             raise
         except Exception as exc:
+            # Immediately revoke gate BEFORE P5 / backoff / next resolve (A04)
+            uctx.active_token = ""
             dur_ms = (time.perf_counter() - t0) * 1000.0
-            is_timeout = isinstance(exc, asyncio.TimeoutError)
+            is_runtime_timeout = isinstance(exc, _RuntimeDeadlineExceeded)
             max_attempts = nir.retry.max_attempts if nir.retry is not None else 1
             backoff = nir.retry.backoff_seconds if nir.retry is not None else 0.0
             stream_blocks_retry = emitted_box[0] and nir.stream is not None and not nir.stream.retry_after_emit
 
-            if is_timeout and not nir.replay_safe:
+            if is_runtime_timeout and not nir.replay_safe:
                 outcome_kind = "unknown"
                 can_retry = False
                 final_exc: Exception = UnknownOutcomeError(
                     f"Node {nir.id!r} unit {uctx.unit_id} timed out with replay_safe=False; auto-retry forbidden."
                 )
-            elif is_timeout:
+            elif is_runtime_timeout:
                 outcome_kind = "timeout"
                 can_retry = (uctx.attempt_no < max_attempts) and not stream_blocks_retry
-                final_exc = TimeoutError(
-                    f"Node {nir.id!r} unit {uctx.unit_id} timed out after {nir.timeout.seconds}s."  # type: ignore[union-attr]
-                )
+                sec_str = f"{nir.timeout.seconds}s" if nir.timeout is not None else "deadline"
+                final_exc = TimeoutError(f"Node {nir.id!r} unit {uctx.unit_id} timed out after {sec_str}.")
             else:
                 outcome_kind = "failed"
                 retry_on = nir.retry.retry_on if nir.retry is not None else ()
@@ -835,7 +865,7 @@ class _InvocationRunner:
                 self._emit_trace(
                     TraceEvent(
                         invocation_id=self.invocation_id,
-                        kind="attempt_timeout" if is_timeout else "attempt_failed",
+                        kind="attempt_timeout" if is_runtime_timeout else "attempt_failed",
                         node_id=nir.id,
                         occurrence_id=occurrence_id,
                         unit_id=uctx.unit_id,
@@ -847,7 +877,34 @@ class _InvocationRunner:
                         payload=str(final_exc),
                     )
                 )
-            await self._notify_resolver_observe(
+
+            next_status = "retry_due" if can_retry else ("unknown" if outcome_kind == "unknown" else "failed")
+            unit_p5 = replace(unit_state_p1, status=next_status, error=str(final_exc))
+
+            def _t_p5(st: RuntimeState) -> RuntimeState:
+                occ_cur2 = st.active_occurrences[occurrence_id]
+                occ_p5 = replace(
+                    occ_cur2,
+                    units=occ_cur2.units.with_updates({uctx.unit_id: unit_p5}, freeze_values=False),
+                )
+                return replace(
+                    st,
+                    active_occurrences=st.active_occurrences.with_updates({occurrence_id: occ_p5}, freeze_values=False),
+                )
+
+            # Commit P5 FIRST, then dispatch non-blocking observe() (A03)
+            await self._commit_transition(
+                "P5",
+                _t_p5,
+                node_id=nir.id,
+                occurrence_id=occurrence_id,
+                unit_id=uctx.unit_id,
+                attempt_no=uctx.attempt_no,
+                operator_id=op.resolved_id,
+                operator_version=op.version,
+            )
+            self._schedule_resolver_observe(
+                nir,
                 AttemptOutcome(
                     invocation_id=self.invocation_id,
                     node_id=nir.id,
@@ -860,20 +917,36 @@ class _InvocationRunner:
                     duration_ms=dur_ms,
                     error_type=type(final_exc).__name__,
                     stream_emitted=emitted_box[0],
-                )
+                ),
             )
 
-            next_status = "retry_due" if can_retry else ("unknown" if outcome_kind == "unknown" else "failed")
-            unit_p5 = replace(unit_state_p1, status=next_status, error=str(final_exc))
+            if can_retry:
+                return "retry", backoff
+            uctx.settled = True
+            raise final_exc from exc
 
-            def _t_p5(st: RuntimeState) -> RuntimeState:
+        # Phase 2: Business succeeded — commit P2 outside business try/except so CommitFailedError never retries business (A04)
+        dur_ms = (time.perf_counter() - t0) * 1000.0
+        uctx.settled = True
+        uctx.active_token = ""
+
+        if not nir.merge_p2_p6:
+            unit_done = replace(unit_state_p1, status="completed", result=frozen_out)
+
+            def _t_p2(st: RuntimeState) -> RuntimeState:
                 occ_cur2 = st.active_occurrences[occurrence_id]
-                occ_p5 = replace(occ_cur2, units=occ_cur2.units.with_updates({uctx.unit_id: unit_p5}, freeze_values=False))
-                return replace(st, active_occurrences=st.active_occurrences.with_updates({occurrence_id: occ_p5}, freeze_values=False))
+                occ_done = replace(
+                    occ_cur2,
+                    units=occ_cur2.units.with_updates({uctx.unit_id: unit_done}, freeze_values=False),
+                )
+                return replace(
+                    st,
+                    active_occurrences=st.active_occurrences.with_updates({occurrence_id: occ_done}, freeze_values=False),
+                )
 
             await self._commit_transition(
-                "P5",
-                _t_p5,
+                "P2",
+                _t_p2,
                 node_id=nir.id,
                 occurrence_id=occurrence_id,
                 unit_id=uctx.unit_id,
@@ -882,18 +955,50 @@ class _InvocationRunner:
                 operator_version=op.version,
             )
 
-            if can_retry:
-                return "retry", backoff
-            uctx.settled = True
-            raise final_exc from exc
+        if self.trace_mode == "full":
+            self._emit_trace(
+                TraceEvent(
+                    invocation_id=self.invocation_id,
+                    kind="attempt_completed",
+                    node_id=nir.id,
+                    occurrence_id=occurrence_id,
+                    unit_id=uctx.unit_id,
+                    attempt_no=uctx.attempt_no,
+                    attempt_token=attempt_token,
+                    operator_id=op.resolved_id,
+                    operator_version=op.version,
+                    duration_ms=dur_ms,
+                )
+            )
+        # Non-blocking observe strictly AFTER P2 commit (A03)
+        self._schedule_resolver_observe(
+            nir,
+            AttemptOutcome(
+                invocation_id=self.invocation_id,
+                node_id=nir.id,
+                occurrence_id=occurrence_id,
+                unit_id=uctx.unit_id,
+                attempt_no=uctx.attempt_no,
+                operator_id=op.resolved_id,
+                operator_version=op.version,
+                outcome="completed",
+                duration_ms=dur_ms,
+                stream_emitted=emitted_box[0],
+            ),
+        )
+        return "completed", frozen_out
 
     async def _run_map_units(
         self,
         nir: NodeIR,
         occurrence_id: str,
         iteration: int,
-        unit_inputs: list[Any],
+        unit_inputs: tuple[Any, ...],
     ) -> list[Any]:
+        """Bounded concurrency Map (max_parallelism = max active attempts; backoff does not hold a slot).
+
+        Fail-fast: on first terminal unit failure, cancels sibling worker tasks and cleans up pending timers (A06).
+        """
         assert nir.map is not None
         total = len(unit_inputs)
         if total == 0:
@@ -906,6 +1011,7 @@ class _InvocationRunner:
         ready: asyncio.Queue[_UnitExecCtx | None] = asyncio.Queue()
         pending_timers: set[asyncio.TimerHandle] = set()
         first_error: BaseException | None = None
+        workers: list[asyncio.Task[None]] = []
         loop = asyncio.get_running_loop()
 
         def _enqueue_next() -> bool:
@@ -924,9 +1030,7 @@ class _InvocationRunner:
             nonlocal completed, first_error
             while True:
                 uctx = await ready.get()
-                if uctx is None:
-                    return
-                if first_error is not None and nir.map.fail_fast:  # type: ignore[union-attr]
+                if uctx is None or first_error is not None:
                     return
                 try:
                     status, payload = await self._execute_unit_attempt(nir, occurrence_id, iteration, uctx)
@@ -949,16 +1053,23 @@ class _InvocationRunner:
                             pending_timers.add(handle)
                         else:
                             ready.put_nowait(uctx)
+                except asyncio.CancelledError:
+                    raise
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
+                        # Fail-fast: cancel all running sibling workers immediately (A06)
+                        cur_task = asyncio.current_task()
+                        for w in workers:
+                            if w is not cur_task and not w.done():
+                                w.cancel()
                     for _ in range(max_par):
                         ready.put_nowait(None)
                     return
 
         workers = [asyncio.create_task(_worker()) for _ in range(max_par)]
         try:
-            await asyncio.gather(*workers)
+            await asyncio.gather(*workers, return_exceptions=True)
         finally:
             for h in pending_timers:
                 h.cancel()
@@ -982,19 +1093,22 @@ class _InvocationRunner:
         occurrence_id = f"{node_id}#{self._occ_seq}"
         base_versions = dict(self.state.context_versions)
 
-        # 1. Pure input_mapping (once per occurrence, no InputMapped commit)
-        selected_input: Any = None
+        # 1. Pure input_mapping (evaluated once per occurrence, frozen into canonical value — A01)
+        frozen_selected: Any = None
         try:
             if nir.selected_input_contract is not None:
                 incoming_frozen = FrozenMap._wrap_owned(incoming_payloads)
                 with pure_stage_scope():
                     if callable(nir.input_mapping):
-                        raw_in = nir.input_mapping(
-                            MappingView(
-                                context=self.state.context,
-                                incoming=incoming_frozen,
-                                invocation_input=self.invocation_input,
-                            )
+                        raw_in = _reject_awaitable(
+                            nir.input_mapping(
+                                MappingView(
+                                    context=self.state.context,
+                                    incoming=incoming_frozen,
+                                    invocation_input=self.invocation_input,
+                                )
+                            ),
+                            f"Node {nir.id!r} input_mapping",
                         )
                     else:
                         raw_in = _eval_template(
@@ -1003,26 +1117,30 @@ class _InvocationRunner:
                             incoming=incoming_frozen,
                             invocation_input=self.invocation_input,
                         )
-                selected_input = nir.selected_input_contract.validate(raw_in)
+                validated_in = nir.selected_input_contract.validate(raw_in)
+                frozen_selected = freeze(validated_in)
 
             # 2. Unified Unit execution (Single = 1 Unit, Map = N Units)
             if nir.map is not None:
-                unit_inputs = list(selected_input)
-                unit_outputs = await self._run_map_units(nir, occurrence_id, iteration, unit_inputs)
+                unit_inputs_frozen = tuple(frozen_selected)
+                unit_outputs = await self._run_map_units(nir, occurrence_id, iteration, unit_inputs_frozen)
                 if nir.map.aggregate is not None:
                     with pure_stage_scope():
-                        raw_node_out = nir.map.aggregate(
-                            AggregationView(
-                                inputs=tuple(unit_inputs),
-                                outputs=tuple(unit_outputs),
-                                context=self.state.context,
-                            )
+                        raw_node_out = _reject_awaitable(
+                            nir.map.aggregate(
+                                AggregationView(
+                                    inputs=unit_inputs_frozen,
+                                    outputs=tuple(unit_outputs),
+                                    context=self.state.context,
+                                )
+                            ),
+                            f"Node {nir.id!r} map.aggregate",
                         )
                     node_output = freeze(nir.node_output_contract.validate(raw_node_out))
                 else:
                     node_output = freeze(unit_outputs)
             else:
-                uctx = _UnitExecCtx(unit_id="u0", unit_index=0, unit_input=selected_input)
+                uctx = _UnitExecCtx(unit_id="u0", unit_index=0, unit_input=frozen_selected)
                 while True:
                     status, payload = await self._execute_unit_attempt(nir, occurrence_id, iteration, uctx)
                     if status == "completed":
@@ -1038,7 +1156,10 @@ class _InvocationRunner:
             if nir.output_binding is not None:
                 with pure_stage_scope():
                     if callable(nir.output_binding):
-                        bound = nir.output_binding(OutputView(result=node_output, context=self.state.context))
+                        bound = _reject_awaitable(
+                            nir.output_binding(OutputView(result=node_output, context=self.state.context)),
+                            f"Node {nir.id!r} output_binding",
+                        )
                     else:
                         bound = _eval_template(
                             nir.output_binding,
@@ -1071,8 +1192,9 @@ class _InvocationRunner:
                         elif edge.condition is None:
                             edge_evals.append((edge, True))
                         else:
-                            edge_evals.append((edge, bool(edge.condition(cview))))
-                pruned_occs = st.active_occurrences.with_updates({}, {occurrence_id})
+                            cond_res = _reject_awaitable(edge.condition(cview), f"Edge {edge.id!r} condition")
+                            edge_evals.append((edge, bool(cond_res)))
+                pruned_occs = st.active_occurrences.with_updates({}, {occurrence_id}, freeze_values=False)
                 return replace(st, context=new_ctx, context_versions=new_vers, active_occurrences=pruned_occs)
 
             commit_kind: CommitKind = "P2+P6" if nir.merge_p2_p6 else "P6"
@@ -1111,17 +1233,22 @@ class _InvocationRunner:
                 with pure_stage_scope():
                     cview = ConditionView(result=None, context=self.state.context, error=exc)
                     for e in error_edges:
-                        if e.condition is None or bool(e.condition(cview)):
+                        if e.condition is None:
                             selected_err_edges.append(e)
+                        else:
+                            cond_res = _reject_awaitable(e.condition(cview), f"Edge {e.id!r} condition")
+                            if bool(cond_res):
+                                selected_err_edges.append(e)
                 if selected_err_edges:
                     err_payload = freeze({"error_type": type(exc).__name__, "message": str(exc), "node_id": node_id})
 
                     def _t_err_p6(st: RuntimeState) -> RuntimeState:
-                        pruned_occs = st.active_occurrences.with_updates({}, {occurrence_id})
+                        pruned_occs = st.active_occurrences.with_updates({}, {occurrence_id}, freeze_values=False)
                         return replace(st, active_occurrences=pruned_occs)
 
                     await self._commit_transition("P6", _t_err_p6, node_id=node_id, occurrence_id=occurrence_id)
                     sel_ids = {e.id for e in selected_err_edges}
+                    pending_checks = []
                     for edge in self.ir.outgoing[node_id]:
                         is_sel = edge.id in sel_ids
                         target_scope = self._scope_for_edge(scope, edge)
@@ -1131,7 +1258,9 @@ class _InvocationRunner:
                             "selected" if is_sel else "not_selected",
                             err_payload if is_sel else None,
                         )
-                        self._check_node_ready(target_scope, edge.target)
+                        pending_checks.append((target_scope, edge.target))
+                    for target_scope, target_node in pending_checks:
+                        self._check_node_ready(target_scope, target_node)
                     return
             raise
 
@@ -1155,6 +1284,20 @@ class _InvocationRunner:
         if not self._running_tasks and (not self._ready_queue or self._fatal_error is not None):
             self._done_event.set()
 
+    async def _cleanup_background_tasks(self) -> None:
+        for t in list(self._running_tasks):
+            if not t.done():
+                t.cancel()
+        if self._running_tasks:
+            await asyncio.gather(*list(self._running_tasks), return_exceptions=True)
+            self._running_tasks.clear()
+        for t in list(self._observe_tasks):
+            if not t.done():
+                t.cancel()
+        if self._observe_tasks:
+            await asyncio.gather(*list(self._observe_tasks), return_exceptions=True)
+            self._observe_tasks.clear()
+
     async def run(self) -> RunResult:
         # P0: Create invocation
         await self._commit_transition("P0", lambda st: st)
@@ -1167,7 +1310,14 @@ class _InvocationRunner:
             self._ready_queue.append(("", self.ir.entry, {}))
 
         self._spawn_ready()
-        await self._done_event.wait()
+        try:
+            await self._done_event.wait()
+        except asyncio.CancelledError:
+            self._ready_queue.clear()
+            await self._cleanup_background_tasks()
+            raise
+
+        await self._cleanup_background_tasks()
 
         if self._fatal_error is not None:
             err = self._fatal_error

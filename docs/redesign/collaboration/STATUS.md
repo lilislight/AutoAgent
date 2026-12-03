@@ -1,24 +1,26 @@
 # 当前协作状态
 
-当前阶段：Prototype 01 — Execution & Graph Runtime。
-当前状态：原型任务已发布，等待项目负责人触发实现 Agent。
-下一执行者：由项目负责人选择的实现 Agent；提交后主 Agent 验收。
+当前阶段：Prototype 01.1 — 已确定 Workflow/Operator 语义修复；RuntimeState/Scheduler 设计并行讨论。
+原型审查基线：core-redesign @ 771d48b23afee9788fee061a840448819f6eb9a6。
+当前状态：主 Agent 已完成静态审查，基础编程范式可行，发布限定修复任务，等待负责人触发实现 Agent。
+下一执行者：实现 Agent 修复 A 类；主 Agent 与负责人讨论 B 类，不需等待新一轮纯 MD 评审。
 
 | 项目 | 路径 |
 | --- | --- |
-| 当前执行任务（优先依据） | prototype/001-可执行原型任务.md |
-| 最新基础模型评审（末尾 R-035） | discussion/002-05-辅助评审.md |
-| 前轮完整 Agent 迁移走查 | discussion/002-04-主方案.md |
-| 详细状态及提交协议 | discussion/002-03-主方案.md |
-| 已确认方向 | decisions/ADR-001-Core设计范围.md、ADR-002-Core运行模型方向.md、ADR-003-业务状态与生命周期边界.md、ADR-004-统一执行与InvocationContext方向.md |
-| 协作规则 | README.md |
+| 当前执行任务（优先依据） | prototype/002-原型分层审查与修复任务.md |
+| 原型开发任务 | prototype/001-可执行原型任务.md |
+| 原型实现与报告 | ../core_prototype/REPORT.md |
+| 最新基础模型评审（R-035） | discussion/002-05-辅助评审.md |
+| 状态与提交语义讨论 | discussion/002-03-主方案.md |
 
-## 原型基线
+## 范围
 
-项目负责人授权开始简单可执行原型。基础编程模型以 R-035 及本次外部资源讨论为原型基线：唯一 input_mapping（模板/纯函数）、独立 Operator 与 output_binding、Operator 单业务输入输出，不注入 InvocationContext 或其他依赖参数，Operator 内部统一访问外部资源；不要求 ExecutionScope 概念。Capability 外置，Core 通用 Resolver 支持 retry 动态解析；不新增 Progress，Stream 按 attempt 隔离重试。图调度、精简状态与内存原子提交一并验证。原型默认独立 P2，同时试验安全合并；不是最终生产持久化默认决策。
+A 类：已确定的输入所有权/不可变性、Contract、动态 Resolver、Attempt/Retry/Stream/Fencing、外部资源及 Map 统一执行等缺陷；修复并提交回归测试。
+B 类：RuntimeState/SchedulerState 完整性、Graph activation/loop/join/termination、Map 状态结构、持久化与分布式协议、模块拆分等未充分设计的底层问题；记录与补反例，不自行定稿或大改。
+C 类：统一 InputMapping、单业务入参 Operator、OutputBinding、外部资源内部访问、共享 Unit Attempt、动态 Resolver、契约分层、按 Attempt 的 Stream 等范式保留。
+D 类：补充代表性 benchmark 与真实样本，复跑测试；现有 17 passed 为实现方报告，主 Agent 尚未独立复跑完整仓库。
 
 ## 下一步
 
-实现 Agent 先同步最新 core-redesign，阅读 prototype/001-可执行原型任务.md，从该分支创建独立实验分支（建议 core-prototype-01），仅在 experiments/core_prototype/ 内完成源码、三个示例、测试、benchmark 和实际运行报告，提交并推送；报告分支及 SHA。不要修改生产 Core、现有 Agent、ADR、STATUS 或历史讨论文件，不合并生产分支。无需先再提交一轮纯 MD 评审。
-
-用户触发主 Agent 后审查实际实现、尽可能独立运行测试与 benchmark，再决定是否迭代。尚无原型实现或实测。议题 002 的基础方向已转入原型验证，生产级状态、调度与持久化细节未定稿，不自动关闭或标为最终 ADR。
+实现 Agent 同步最新 core-redesign，直接读取 002 修复任务，沿用负责人指定的 docs/redesign/core_prototype/，提交源码、测试及 REPORT-01.1.md，推送 core-redesign。不得修改生产 Core、历史 ADR、STATUS 或既有任务。A 修复需要 B 的重大决策时先记录阻塞；不自行设计完整 RuntimeState/Scheduler。
+主 Agent 与负责人讨论 B 类设计并对修复代码再验收。暂不进入 Durable Runtime，未确认生产级最终持久化策略。

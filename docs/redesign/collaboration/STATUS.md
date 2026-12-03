@@ -1,32 +1,24 @@
 # 当前协作状态
 
-当前阶段：基础编程模型、领域模型与执行协议联合审查。
-当前议题：002 — 统一 Source、Node Contract、Stream Retry 与 User Event。
-当前轮次：05。
-当前状态：等待辅助 Agent 评审。
-下一执行者：辅助 Agent。
+当前阶段：Prototype 01 — Execution & Graph Runtime。
+当前状态：原型任务已发布，等待项目负责人触发实现 Agent。
+下一执行者：由项目负责人选择的实现 Agent；提交后主 Agent 验收。
 
 | 项目 | 路径 |
 | --- | --- |
-| 当前主方案 | discussion/002-05-主方案.md |
-| 本轮评审目标 | discussion/002-05-辅助评审.md |
-| 上轮主方案（完整 Agent 迁移走查） | discussion/002-04-主方案.md |
-| 上轮评审 | discussion/002-04-辅助评审.md |
+| 当前执行任务（优先依据） | prototype/001-可执行原型任务.md |
+| 最新基础模型评审（末尾 R-035） | discussion/002-05-辅助评审.md |
+| 前轮完整 Agent 迁移走查 | discussion/002-04-主方案.md |
 | 详细状态及提交协议 | discussion/002-03-主方案.md |
-| 已确认范围与方向 | decisions/ADR-001-Core设计范围.md |
-| 运行模型方向 | decisions/ADR-002-Core运行模型方向.md |
-| 业务状态边界 | decisions/ADR-003-业务状态与生命周期边界.md |
-| 统一执行方向 | decisions/ADR-004-统一执行与InvocationContext方向.md |
+| 已确认方向 | decisions/ADR-001-Core设计范围.md、ADR-002-Core运行模型方向.md、ADR-003-业务状态与生命周期边界.md、ADR-004-统一执行与InvocationContext方向.md |
 | 协作规则 | README.md |
 
-## 用户最新要求
+## 原型基线
 
-不为 Coding Agent 提供多套重叠输入机制，要求简单、一致性强的方案，并核查 Node Contract 是否能正确解析及是否有必要解析。用户指出从 LLM Result 产生 ToolCall User Event 即可，无需为工具 UI 引入 Progress 概念或伪 Stream；质疑 Stream 禁止 Retry 的规则。此前确认的通用 Resolver 动态重新解析、只管理单 Invocation 数据、外部 Context 可读写、统一 Operator/Runtime API 与显式 Continuation 方向不变。
-
-## 本轮主候选与待审查
-
-唯一 Node.source（普通和 Map 同一字段、同一引用语法），Map 仅展开集合；无独立任意 InputMapping/Map.source。复杂输入在 Operator 或明确上游准备步骤构建。对比 S（仅引用）、T（唯一 source 可用纯 selector）、M（仅 Map 可用 selector），要求最终推荐一套规则，不并列提供等价机制。Node Contract 区分 selected input、unit input/result 与 node output、stream/reducer/aggregation、动态 executable expected contract；静态可知尽早校验、动态数据运行时校验。取消新增 Progress，Stream 按 attempt 隔离并允许符合安全策略的重试。详细迁移与持久化默认仍待评审，未写最终 ADR、未运行测试。
+项目负责人授权开始简单可执行原型。基础编程模型以 R-035 及本次外部资源讨论为原型基线：唯一 input_mapping（模板/纯函数）、独立 Operator 与 output_binding、Operator 单业务输入输出，不注入 InvocationContext 或其他依赖参数，Operator 内部统一访问外部资源；不要求 ExecutionScope 概念。Capability 外置，Core 通用 Resolver 支持 retry 动态解析；不新增 Progress，Stream 按 attempt 隔离重试。图调度、精简状态与内存原子提交一并验证。原型默认独立 P2，同时试验安全合并；不是最终生产持久化默认决策。
 
 ## 下一步
 
-辅助 Agent 同步最新分支，先读 002-05 与前两轮主方案及评审，基于 refactor 63a22a0 核查 Compiler/Contract 及完整 Agent Workflow，给唯一推荐输入规则、15 节点/22 边迁移草图、契约推导与验证边界、Resolver/Stream Retry/User Event 正确性及性能代价。提交 002-05-辅助评审.md，不修改 STATUS、ADR 或实现代码。用户回到主 Agent 后继续讨论。
+实现 Agent 先同步最新 core-redesign，阅读 prototype/001-可执行原型任务.md，从该分支创建独立实验分支（建议 core-prototype-01），仅在 experiments/core_prototype/ 内完成源码、三个示例、测试、benchmark 和实际运行报告，提交并推送；报告分支及 SHA。不要修改生产 Core、现有 Agent、ADR、STATUS 或历史讨论文件，不合并生产分支。无需先再提交一轮纯 MD 评审。
+
+用户触发主 Agent 后审查实际实现、尽可能独立运行测试与 benchmark，再决定是否迭代。尚无原型实现或实测。议题 002 的基础方向已转入原型验证，生产级状态、调度与持久化细节未定稿，不自动关闭或标为最终 ADR。
